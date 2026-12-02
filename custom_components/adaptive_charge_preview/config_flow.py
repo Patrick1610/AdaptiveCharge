@@ -31,7 +31,7 @@ CHARGER_SECTIONS = {
     ),
     "tariff_settings": (
         "price_interval_min", "price_attribute", "price_time_key", "import_price_key",
-        "export_contract", "export_price_key", "zonneplan_tax_eur_kwh",
+        "export_contract", "export_price_key", "zonneplan_market_price_entity", "zonneplan_tax_eur_kwh",
         "zonneplan_tax_valid_until", "zonneplan_import_fee_eur_kwh",
         "zonneplan_export_fee_eur_kwh", "zonneplan_bonus_eligible",
         "bonus_export_ytd_entity", "bonus_export_year", "maximum_export_kw",
@@ -63,10 +63,12 @@ CHARGER_OPTIONAL_ENTITIES = {
     "charger_connectivity_entity": ["binary_sensor"],
     "system_profile_entity": ["sensor", "select"],
     "bonus_export_ytd_entity": ["sensor"],
+    "zonneplan_market_price_entity": ["sensor"],
 }
 
 SHOW_ZONNEPLAN = {"field": "export_contract", "value": "zonneplan"}
 SHOW_BONUS = {"field": "zonneplan_bonus_eligible", "value": True}
+ENTITY_VISIBILITY = {"bonus_export_ytd_entity": SHOW_BONUS, "zonneplan_market_price_entity": SHOW_ZONNEPLAN}
 
 
 def identity(hass: Any, entity_id: str) -> str:
@@ -123,7 +125,7 @@ def charger_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
         vol.Required("plug_entity", default=data.get("plug_entity", vol.UNDEFINED)): entity(["binary_sensor"]),
     }
     for key, domains in CHARGER_OPTIONAL_ENTITIES.items():
-        marker = VisibleOption(key, visible=SHOW_BONUS) if key == "bonus_export_ytd_entity" else vol.Optional(key)
+        marker = VisibleOption(key, visible=ENTITY_VISIBILITY[key]) if key in ENTITY_VISIBILITY else vol.Optional(key)
         fields[marker] = entity(domains)
     for key, default, lower, upper in (("power_kw", 11, 1, 22), ("reserve_min", 15, 0, 60), ("minimum_min", 3, 1, 30), ("house_kw", 0.5, 0, 30), ("price_interval_min", 15, 15, 60)):
         fields[vol.Required(key, default=data.get(key, default))] = vol.All(vol.Coerce(float), vol.Range(min=lower, max=upper))
@@ -186,6 +188,8 @@ def charger_data(user_input: dict[str, Any], stored: dict[str, Any]) -> dict[str
         cleared = (CHARGER_OPTIONAL_ENTITIES.keys() & names) - edits.keys()
         if data.get("export_contract") != "zonneplan" or not data.get("zonneplan_bonus_eligible"):
             cleared.discard("bonus_export_ytd_entity")
+        if data.get("export_contract") != "zonneplan":
+            cleared.discard("zonneplan_market_price_entity")
         for name in cleared:
             data.pop(name, None)
     return data

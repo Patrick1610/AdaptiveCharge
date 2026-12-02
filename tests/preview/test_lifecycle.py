@@ -195,6 +195,7 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         assert initial_values["tariff_settings"]["price_attribute"] == "data"
         tariff_fields = {field["name"]: field for field in layout["tariff_settings"]["schema"]}
         assert tariff_fields["zonneplan_tax_eur_kwh"]["visible"]["value"] == "zonneplan"
+        assert tariff_fields["zonneplan_market_price_entity"]["visible"]["value"] == "zonneplan"
         assert tariff_fields["bonus_export_ytd_entity"]["visible"]["field"] == "zonneplan_bonus_eligible"
         assert not tariff_fields["export_price_key"].get("required")
         basic = {
@@ -206,6 +207,7 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
             "export_contract": "zonneplan", "export_price_key": "",
             "zonneplan_tax_eur_kwh": .11, "zonneplan_tax_valid_until": "2026-12-31",
             "zonneplan_bonus_eligible": True, "bonus_export_ytd_entity": "sensor.ytd",
+            "zonneplan_market_price_entity": "sensor.enever_market",
         }
         conn = {"meter_entity": "sensor.energy", "plug_entity": "binary_sensor.plug",
                 "control_feedback_entity": "sensor.charge_mode"}

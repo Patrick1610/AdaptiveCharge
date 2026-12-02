@@ -42,11 +42,18 @@ sluiten de opdracht af. De maximale Manual-laadtijd geldt per opdracht.
 
 Voeg `Patrick1610/AdaptiveCharge` zo nodig toe als custom repository van het type
 **Integration**. Zet bij die repository **Show beta versions** aan, open opnieuw
-downloaden en kies expliciet `v5.2.0b11`. Met beta's ingeschakeld biedt HA Marketplace ook
+downloaden en kies expliciet `v5.2.0b12`. Met beta's ingeschakeld biedt HA Marketplace ook
 latere beta's aan; gebruik geen onbedoelde automatische upgrade.
 Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie
 voor de laadpaal en afzonderlijke voertuigen als subconfiguraties.
+
+Zonneplan gebruikt de bestaande all-in prijs voor afname. Voor teruglevering
+vanaf 1 januari 2027 kun je onder **Tariefinstellingen** ook de Enever-sensor
+**Stroomprijs Beursprijs** koppelen. Een mogelijke wettelijke kwartierbodem
+wordt als onzeker gemeld zolang de combinatie met de Zonnebonus niet bevestigd is.
+De terugleververgelijking gebruikt kwartierprijzen. Grovere afnameprijzen
+blijven bruikbaar voor laden op netstroom.
 
 
 Deze beta behoudt het domein `adaptive_charge_preview` voor een gewone update van

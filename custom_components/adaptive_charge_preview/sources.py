@@ -300,10 +300,10 @@ def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float) -> tuple
         solar = max(0.0, forecasts.get(float(hour), 0.0) - house)
         rows.append(Tariff(a, b, buy, sell, solar))
     if config.get("export_contract") == "zonneplan":
-        from .tariffs import export_tariffs
+        from .tariffs import export_is_known, export_tariffs
         rows, contract_warnings = export_tariffs(hass, rows, config, now)
         warnings.extend(contract_warnings)
-        if not any(w in contract_warnings for w in ("export_contract_tax_unconfirmed", "export_contract_tax_expired")):
+        if export_is_known(contract_warnings):
             warnings = [w for w in warnings if w != "export_price_unknown_cost_estimate_incomplete"]
     return rows, warnings
 
