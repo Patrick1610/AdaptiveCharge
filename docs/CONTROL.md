@@ -253,9 +253,10 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
   Een gekoppelde Tesla krijgt daarna zo nodig een laadstart. Bij direct laden
   of noodzakelijke deadline-inhaalenergie verkort AdaptiveCharge de wachttijd
   op een spontane start van 120 naar 30 seconden na bevestiging van Handmatig.
-  Een terugmelding van de laadpaal of een afgeronde laadpaalactie met effectieve
-  stand Handmatig volstaat voor die ene voertuigactie. Bij een time-out wacht
-  AdaptiveCharge eerst op terugmelding. Blijft vermogensbewijs uit, dan kan
+  Die ene voertuigactie vereist vers laag vermogen en een laadpaal die Aan
+  meldt, of een recente afgeronde laadpaalactie in dezelfde Home Assistant-sessie
+  met effectieve stand Handmatig en een nieuw vermogensmonster. Bij een time-out
+  wacht AdaptiveCharge eerst op terugmelding. Blijft vermogensbewijs uit, dan kan
   AdaptiveCharge één keer de opdracht aan de laadpaal herhalen, op dezelfde
   aansluiting en bij vers laag vermogen, een nieuw laadpaalrapport, de
   laadpaalschakelaar uit en een ongewijzigde kWh-teller. Na bewezen laden lokt

@@ -515,8 +515,9 @@ class ChargerControl:
         if snapshot is None:
             return
         request = self.coordinator.sessions[vehicle_id]
-        continuing_manual = self.owned_manual and self.grant and self.grant["vehicle_id"] != vehicle_id
-        old = self.grant if self.grant and self.grant["vehicle_id"] == vehicle_id and self.grant["connection_id"] == snapshot.connection_id else {}
+        previous = self.grant
+        continuing_manual = self.owned_manual and previous and previous["vehicle_id"] != vehicle_id
+        old = previous if previous and previous["vehicle_id"] == vehicle_id and previous["connection_id"] == snapshot.connection_id else {}
         if self.limit and self.limit["vehicle_id"] != vehicle_id:
             self.dormant_limits.append(self.limit)
             self.limit = None
@@ -540,10 +541,13 @@ class ChargerControl:
         self.grant["binding"] = self._binding(vehicle_id)
         self.grant["start_watch_since"] = old.get("start_watch_since")
         replacing_start = self.pending["kind"] == "manual" if self.pending else self.grant["start_watch_since"] is not None
-        if old and old["generation"] != request.generation and replacing_start:
-            # A user Start creates new intent, while preserving metered energy.
+        if previous and previous["generation"] != request.generation and replacing_start:
+            # Keep ownership needed for a stop, but never borrow an old start
+            # attempt or readback for the freshly authorized order.
             self.pending = None
-            self.owned_manual = False
+            if old.get("manual_since") is not None:
+                self.grant["manual_seconds"] += max(0, request.started_at - old["manual_since"])
+            self.grant["manual_since"] = None
             self.grant["start_watch_since"] = None
             self._start_restored_at = 0.0
         native_generation = state(self.hass, self.config.get("generation_entity"))
@@ -928,7 +932,7 @@ class ChargerControl:
         return bool(
             self.pending.get("charger_call_completed") and started is not None
             and started >= self._start_restored_at
-            and VEHICLE_START_SETTLE_SECONDS <= now - started <= FEEDBACK_TIMEOUT
+            and VEHICLE_START_SETTLE_SECONDS <= now - started <= 2 * FEEDBACK_TIMEOUT
             and power["fresh"] and power["received_at"] > started
             and feedback and feedback.attributes.get("effective_mode") == "MANUAL_CHARGING"
         )
@@ -962,7 +966,7 @@ class ChargerControl:
 
     async def _manual(self, now: float, *, urgent: bool = False) -> None:
         cfg = self.config
-        if self.owned_manual and self.pending is None:
+        if self.owned_manual and self.pending is None and self.grant.get("manual_since") is not None:
             since = self.grant.get("start_watch_since") if self.grant else None
             if since is not None:
                 power = physical_power(self.hass, cfg, now)
@@ -975,10 +979,11 @@ class ChargerControl:
                     return  # Preserve command; neither retry On nor cancel a phase pause.
             self.status = "manual_requested"  # Zero/anonymous OFF is not a retry.
             return
-        if not self.owned_manual:
+        if not self.owned_manual or self.pending is None:
             if not (self._mode_confirmed("Smart" if self._ai_grant else "Green") or self._mode_confirmed("Manual")):
                 self.status = "waiting_existing_mode_feedback"
                 return
+            owned_before = self.owned_manual
             self.owned_manual = True
             prior_manual_since = self.grant.get("manual_since")
             if self.grant and self.grant.get("manual_since") is None:
@@ -987,7 +992,7 @@ class ChargerControl:
             try:
                 await self._call("select", "select_option", cfg["control_mode_entity"], option="Manual")
             except DispatchRefused:
-                self.owned_manual, self.pending = False, None
+                self.owned_manual, self.pending = owned_before, None
                 self.grant["manual_since"] = prior_manual_since
                 raise  # No Manual service was issued, so no charger cleanup is owed.
             self.status = "waiting_manual_feedback"
@@ -1025,7 +1030,8 @@ class ChargerControl:
             if now - pending["mode_ack_at"] >= settle:
                 await self._start_switch(switch.entity_id, "charger_start_at", now)
             return
-        if idle and vehicle_switch and vehicle_switch.state == "off" and not vehicle_start and self._may_request_vehicle_start(now, power):
+        manual_settled = now - pending["mode_ack_at"] >= settle
+        if idle and manual_settled and vehicle_switch and vehicle_switch.state == "off" and not vehicle_start and self._may_request_vehicle_start(now, power):
             await self._start_switch(vehicle_switch.entity_id, "vehicle_start_at", now)
             return
         last_start = max(charger_start or 0, vehicle_start or 0)

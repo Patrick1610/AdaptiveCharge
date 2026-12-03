@@ -604,8 +604,8 @@ async def test_id3_cannot_write_a_limit_even_when_a_writer_was_configured(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outlet_completed", [True, False])
-async def test_tesla_vehicle_start_is_only_sent_for_explicit_new_block(tmp_path, outlet_completed):
+@pytest.mark.parametrize(("outlet_completed", "elapsed"), [(True, 21), (False, 21), (True, 121)])
+async def test_tesla_vehicle_start_is_only_sent_for_explicit_new_block(tmp_path, outlet_completed, elapsed):
     hass,c,v,calls=await controlled(tmp_path, ai=True)
     try:
         change_profile(c,v,vehicle_charge_switch_entity="switch.tesla_charge")
@@ -626,7 +626,8 @@ async def test_tesla_vehicle_start_is_only_sent_for_explicit_new_block(tmp_path,
         hass.services.async_register("switch","turn_on",route)
         await tick(c,3)
         assert calls == [("mode", "Manual"), ("switch", "on")]
-        c.control.pending["charger_start_at"] -= 21
+        c.control.pending["charger_start_at"] -= elapsed
+        hass.states.async_set("sensor.hw_power", 5, {"unit_of_measurement": "W"})
         await tick(c,2)
         if not outlet_completed:
             assert calls == [("mode", "Manual"), ("switch", "on")]
@@ -1467,6 +1468,33 @@ async def test_new_start_can_rearm_after_a_failed_order_without_resetting_energy
         assert calls == [("mode", "Manual"), ("switch", "ignored-on")] * 2
         assert c.sessions[vehicle].generation > generation
         assert c.sessions[vehicle].origin_meter == origin_meter
+        assert not c.control.pending.get("start_retried")
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_new_attachment_does_not_inherit_the_previous_charger_start(tmp_path):
+    hass, c, vehicle, calls = await controlled(tmp_path, ai=True)
+    try:
+        change_profile(c, vehicle, vehicle_charge_switch_entity="switch.tesla_charge")
+        hass.states.async_set("switch.tesla_charge", "off")
+        await c.control.authorize(vehicle)
+
+        async def ignored(call):
+            calls.append((call.data["entity_id"], "on"))
+
+        hass.services.async_register("switch", "turn_on", ignored)
+        await tick(c, 2)
+        assert c.control.pending["charger_call_completed"]
+        c.control.pending["charger_start_at"] -= 21
+        c.control.pending["start_retried"] = True
+        hass.states.async_set("sensor.connection", "connection-b")
+        await c.async_preview_action("start", vehicle, {"target_range_km": 250, "departure": "now"})
+        assert c.control.owned_manual and c.control.pending is None
+        assert c.control.grant["connection_id"] == "connection-b"
+        await tick(c, 2)
+        assert calls == [("mode", "Manual"), ("switch.ev_charger", "on")] * 2
         assert not c.control.pending.get("start_retried")
     finally:
         await close(hass, c)
