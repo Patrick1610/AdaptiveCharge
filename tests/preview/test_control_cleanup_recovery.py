@@ -188,7 +188,7 @@ async def test_timed_out_manual_waits_once_for_feedback(tmp_path, outcome):
 
 
 @pytest.mark.asyncio
-async def test_timed_out_charger_on_still_faults_and_cleans_up_without_resend(tmp_path):
+async def test_timed_out_charger_on_waits_for_physical_feedback_without_resend(tmp_path):
     hass, c, v, calls = await controlled(tmp_path)
     try:
         async def timed_out_on(call):
@@ -197,16 +197,19 @@ async def test_timed_out_charger_on_still_faults_and_cleans_up_without_resend(tm
 
         hass.services.async_register("switch", "turn_on", timed_out_on)
         await tick(c, 3)
-        assert c.control.fault == "actuator_error:TimeoutError"
+        assert c.control.fault is None and c.control.pending["charger_start_at"] > 0
         before = deepcopy(c.sessions[v].as_dict())
         await tick(c, 5)
         assert calls.count(("mode", "Manual")) == 1
         assert calls.count(("switch", "on")) == 1
         assert c.sessions[v].anchor_meter == before["anchor_meter"]
         assert c.sessions[v].anchor_need == before["anchor_need"]
-        assert c.control.fault == "actuator_error:TimeoutError"
-        assert not c.control.owned_manual and c.control.pending is None
-        assert c.control.grant["start_watch_since"] is None
+        assert c.control.fault is None and c.control.owned_manual
+        assert c.control.pending["charger_start_at"] > 0
+        hass.states.async_set("sensor.hw_power", 11000, {"unit_of_measurement": "W"})
+        await tick(c)
+        assert c.control.pending is None
+        assert calls == [("mode", "Manual"), ("switch", "on")]
     finally:
         await close(hass, c)
 

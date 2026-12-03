@@ -249,6 +249,18 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
   bewaarde opdracht blijft bestaan. Expliciete Stop trekt hervattingsrecht in.
 - Nulvermogen, fasepauze of anonieme schakelaar-OFF annuleren niet en veroorzaken
   op zichzelf geen Green-commando. Een echte Stop of vastgestelde ontkoppeling wel.
+- Een nieuwe laadstart bevestigt Handmatig en zet zo nodig eerst de laadpaal aan.
+  Een gekoppelde Tesla krijgt daarna zo nodig een laadstart. Bij direct laden
+  of noodzakelijke deadline-inhaalenergie verkort AdaptiveCharge de wachttijd
+  op een spontane start van 120 naar 30 seconden na bevestiging van Handmatig.
+  Een terugmelding van de laadpaal of een afgeronde laadpaalactie met effectieve
+  stand Handmatig volstaat voor die ene voertuigactie. Bij een time-out wacht
+  AdaptiveCharge eerst op terugmelding. Blijft vermogensbewijs uit, dan kan
+  AdaptiveCharge één keer de opdracht aan de laadpaal herhalen, op dezelfde
+  aansluiting en bij vers laag vermogen, een nieuw laadpaalrapport, de
+  laadpaalschakelaar uit en een ongewijzigde kWh-teller. Na bewezen laden lokt
+  een fasepauze geen nieuwe start uit. Blijft laadvermogen uit, dan verschijnt
+  `physical_start_unconfirmed` terwijl de opdracht bewaard blijft.
 - Automatisch hervatten na een HA-herstart is de standaard voor een bewaarde
   opdracht met toekomstig vertrek en dezelfde aansluiting. Een oude kabeltimestamp
   is geen fout: de stabiele aansluitidentiteit heeft geen leeftijdslimiet.
