@@ -259,8 +259,13 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
   AdaptiveCharge één keer de opdracht aan de laadpaal herhalen, op dezelfde
   aansluiting en bij vers laag vermogen, een nieuw laadpaalrapport, de
   laadpaalschakelaar uit en een ongewijzigde kWh-teller. Na bewezen laden lokt
-  een fasepauze geen nieuwe start uit. Blijft laadvermogen uit, dan verschijnt
-  `physical_start_unconfirmed` terwijl de opdracht bewaard blijft.
+  een fasepauze geen nieuwe start uit. Bij aanhoudend ontbrekende terugmelding
+  toont het dashboard of er een start is verstuurd en volgt een melding.
+  Zodra bruikbare metingen terugkomen, kan de eerste start alsnog plaatsvinden.
+  Bij een al uitgevoerde start wordt laat laadvermogen geaccepteerd zolang
+  hetzelfde blok en dezelfde opdracht gelden.
+  Na een herstart begint de wachttijd opnieuw. Eerdere pogingen blijven
+  geteld en de herstelpoging vereist metingen van ná de herstart.
 - Automatisch hervatten na een HA-herstart is de standaard voor een bewaarde
   opdracht met toekomstig vertrek en dezelfde aansluiting. Een oude kabeltimestamp
   is geen fout: de stabiele aansluitidentiteit heeft geen leeftijdslimiet.
