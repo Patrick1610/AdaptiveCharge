@@ -392,7 +392,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         enphase_profile = shared.get("enphase_profile", SELF_CONSUMPTION)
         idle_mode = "Smart" if enphase_profile == AI_OPTIMISATION else "Green"
         rows, price_warnings = price_rows(self.hass, shared, now)
-        export_known = export_is_known(price_warnings)
+        # Zonneplan marks unresolved export intervals on the rows themselves.
+        export_known = shared.get("export_contract") == "zonneplan" or export_is_known(price_warnings)
         self._process_cable_events(now, shared)
         meter = meter_kwh(self.hass, shared.get("meter_entity"), now)
         meter_observation = measurement(self.hass,shared.get("meter_entity"))
@@ -541,7 +542,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         active = None
                 prediction = self._plan(now,departure,estimated,need.band_kwh if need.source_fresh else 0,rows,planning_power,request,export_known)
                 prediction_data = prediction.as_dict()
-                if "export_price_unknown_cost_estimate_incomplete" in price_warnings and prediction.expected_solar_kwh > 0:
+                if not export_known and prediction.expected_solar_kwh > 0:
                     prediction_data["cost"] = None
                     prediction_data["green_cost"] = None
                 phase = request.phase if request else "idle"

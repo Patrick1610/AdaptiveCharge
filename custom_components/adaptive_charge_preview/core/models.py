@@ -241,6 +241,7 @@ class Tariff:
     buy: float
     sell: float = 0.0
     solar_kw: float = 0.0
+    sell_known: bool = True
 
 
 @dataclass(frozen=True)

@@ -62,10 +62,11 @@ def idle_green_policy(rows: list[Tariff], now: float, timezone: str, *, enabled:
     """
     mean = mean_import_price(rows, now, timezone)
     current = next((r for r in rows if r.start <= now < r.end), None)
-    valid = export_known and mean is not None and current is not None
+    priced = export_known and current is not None and current.sell_known
+    valid = priced and mean is not None
     pause = bool(enabled and valid and current.sell > mean + 1e-9)
     return {"enabled": enabled, "pause": pause, "mean_import_eur_kwh": mean,
-            "export_eur_kwh": current.sell if current and export_known else None,
+            "export_eur_kwh": current.sell if priced else None,
             "reason": "export_above_known_day_mean" if pause else "green_economics_disabled" if not enabled else "economic_inputs_missing_green_allowed" if not valid else "green_export_not_above_mean"}
 
 
@@ -78,6 +79,7 @@ class _Piece:
     buy: float
     sell: float
     solar: float
+    sell_known: bool
     baseline: float = 0.0
 
     @property
@@ -100,19 +102,19 @@ def _replace_span(pieces: list[_Piece], start: float, end: float, mode: str, pow
     return result
 
 
-def _blocks(pieces: list[_Piece], mode: str, *, export_known: bool = True) -> list[Window]:
+def _blocks(pieces: list[_Piece], mode: str) -> list[Window]:
     result: list[Window] = []
     for part in pieces:
         if part.mode != mode or part.end-part.start < .000001:
             continue
         if mode == "Manual":
             green = min(part.solar, part.power)*(part.end-part.start)/3600
-            cost = (part.energy-green)*part.buy + green*part.sell if export_known or not green else None
+            cost = (part.energy-green)*part.buy + green*part.sell if part.sell_known or not green else None
             # additional_kwh is the grid part; Green inside Manual is credited
             # separately in Plan.expected_solar_kwh, just like the existing API.
             extra = part.energy-green
         else:
-            cost = part.energy*part.sell if export_known else None
+            cost = part.energy*part.sell if part.sell_known else None
             extra = 0.0
         window = Window(part.start, part.end, part.energy, cost, extra)
         if result and abs(result[-1].end-part.start) < .001:
@@ -159,11 +161,11 @@ def _practical_pieces(pieces: list[_Piece], power: float, minimum: float, now: f
                         a, b = part.start, part.start+duration
                     else:
                         continue
-                    old_cost = part.power*part.sell
-                    cost = (power-min(power, part.solar))*part.buy + min(power, part.solar)*part.sell
-                    candidates.append(((cost-old_cost)/capacity, a, b))
+                    added_solar = max(0.0, min(power, part.solar) - part.power)
+                    extra_cost = (capacity - added_solar)*part.buy + added_solar*part.sell
+                    candidates.append((not part.sell_known and added_solar > 0, extra_cost/capacity, a, b))
             if candidates:
-                _, a, b = min(candidates)
+                _, _, a, b = min(candidates)
                 for origin in origins:
                     pieces = _replace_span(pieces, origin.start, origin.end,"Green" if origin.baseline else "Pause",origin.baseline)
                 pieces = _replace_span(pieces, a, b, "Manual", power)
@@ -246,7 +248,8 @@ def economic_plan(now: float, departure: float | None, needed: float, band: floa
         from .planner import plan
         if departure-now > MAX_HORIZON_SECONDS:
             return fallback("departure_capacity_requires_early_start")
-        return plan(now, departure, needed, band, rows, power=power, reserve_min=reserve_min, minimum_min=minimum_min, fallback_started=fallback_started, continue_current=continue_current)
+        urgency_rows = rows if export_known else [replace(row, sell_known=False) for row in rows]
+        return plan(now, departure, needed, band, urgency_rows, power=power, reserve_min=reserve_min, minimum_min=minimum_min, fallback_started=fallback_started, continue_current=continue_current)
     mean = mean_import_price(rows, now, timezone)
     mean_basis = "complete_local_days"
     if not full and mean is None:
@@ -254,12 +257,12 @@ def economic_plan(now: float, departure: float | None, needed: float, band: floa
         mean = sum((s.end-s.start)*s.buy for s in slots)/duration if duration else None
         mean_basis = "known_forward_intervals_fallback"
     ceiling = mean-early_offset_cents/100 if not full and mean is not None else None
-    pieces = [_Piece(s.start, s.end, "Pause", 0, s.buy, s.sell, s.solar) for s in slots]
+    pieces = [_Piece(s.start, s.end, "Pause", 0, s.buy, s.sell, s.solar, export_known and s.sell_known) for s in slots]
     choices = []
     for i, s in enumerate(slots):
         hours = (s.end-s.start)/3600
         allowed_import = full or ceiling is not None and s.buy <= ceiling+1e-9
-        if not export_known:
+        if not pieces[i].sell_known:
             # Unknown export is not a free price. This ordering implements the
             # pre-existing Green preference; reported costs remain unknown.
             choices.append((float("-inf"), s.start, i, "green", s.solar*hours))
@@ -300,8 +303,8 @@ def economic_plan(now: float, departure: float | None, needed: float, band: floa
                 green -= duration
     import_ceiling = float("inf") if full else ceiling if ceiling is not None else float("-inf")
     pieces, warnings = _practical_pieces(pieces, power, minimum_min*60, now, continue_current, import_ceiling)
-    windows = _blocks(pieces, "Manual", export_known=export_known)
-    green_windows = _blocks(pieces, "Green", export_known=export_known)
+    windows = _blocks(pieces, "Manual")
+    green_windows = _blocks(pieces, "Green")
     actual = sum(p.energy for p in pieces)
     remaining = max(0, needed-actual)
     unpriced = False
@@ -317,11 +320,14 @@ def economic_plan(now: float, departure: float | None, needed: float, band: floa
     if _short_gaps(windows, minimum_min*60, now if continue_current else None):
         warnings.append("short_pause_retained")
     known_complete = not unpriced and full or not unpriced and sum(p.energy for p in pieces) >= needed-EPSILON_KWH
-    selected_costs = [(min(p.power,p.solar)*p.sell+max(0,p.power-p.solar)*p.buy)/p.power for p in pieces if p.power>0]
+    selected_costs = [
+        (min(p.power,p.solar)*p.sell+max(0,p.power-p.solar)*p.buy)/p.power
+        if p.sell_known or not p.solar else float("inf") for p in pieces if p.power>0
+    ]
     marginal = max(selected_costs, default=float("inf"))
     pauses = []
     for part in pieces:
-        if part.mode == "Pause" and export_known and known_complete and part.sell > marginal+1e-9:
+        if part.mode == "Pause" and part.sell_known and known_complete and part.sell > marginal+1e-9:
             pauses.append(Window(part.start, part.end, 0, 0))
     pauses = _merge_pauses(pauses)
     if any(w.end-w.start < minimum_min*60 for w in pauses):

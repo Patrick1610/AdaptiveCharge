@@ -63,3 +63,17 @@ follow_helpers:
     entry_id:
       selector:
         text: null
+estimate_zonneplan_month:
+  name: Schat Zonneplan-maandvergoeding
+  description: Berekent de niet-negatieve maandvergoeding met volledig gemeten teruglevering en kwartierprijzen vóór maandcorrectie.
+  fields:
+    month:
+      required: true
+      description: Kalendermaand in Nederland, in de vorm YYYY-MM.
+      selector:
+        text: null
+    quarters:
+      required: true
+      description: Voer een YAML-lijst in met start (ISO-tijd met tijdzone), export_kwh en rate_eur_kwh. Neem ook kwartieren met nul export op, dan mag de prijs ontbreken.
+      selector:
+        object: null

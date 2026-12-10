@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import ConfigEntryError, ServiceValidationError, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 import voluptuous as vol
@@ -12,8 +14,11 @@ import voluptuous as vol
 from .const import DOMAIN
 from .coordinator import PreviewCoordinator
 from .sources import charger_settings
+from .tariffs import estimate_zonneplan_month
 
 PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.DATETIME, Platform.SWITCH, Platform.BUTTON]
+COMMAND_ACTIONS = ("start", "set_target", "stop", "follow_helpers")
+MONTH_ESTIMATE_ACTION = "estimate_zonneplan_month"
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -72,9 +77,26 @@ def _register_actions(hass: HomeAssistant) -> None:
             raise ServiceValidationError(str(exc)) from exc
 
     schema = vol.Schema({vol.Required("vehicle_id"): cv.string, vol.Optional("entry_id"): cv.string, vol.Optional("target_range_km"): vol.All(vol.Coerce(float), vol.Range(min=0.1, max=2000)), vol.Optional("departure"): vol.Any(None, cv.string)})
-    for action in ("start", "set_target", "stop", "follow_helpers"):
+    for action in COMMAND_ACTIONS:
         selected_schema = vol.Schema({vol.Required("vehicle_id"): cv.string, vol.Optional("entry_id"): cv.string}) if action in {"stop", "follow_helpers"} else schema
         hass.services.async_register(DOMAIN, action, handle, schema=selected_schema)
+
+    async def estimate_month(call: ServiceCall) -> dict[str, Any]:
+        try:
+            return estimate_zonneplan_month(call.data["month"], call.data["quarters"])
+        except (ValueError, OverflowError) as exc:
+            raise ServiceValidationError(str(exc)) from exc
+
+    month_schema = vol.Schema({
+        vol.Required("month"): cv.string,
+        vol.Required("quarters"): [vol.Schema({
+            vol.Required("start"): cv.string,
+            vol.Required("export_kwh"): vol.Any(int, float, str),
+            vol.Optional("rate_eur_kwh"): vol.Any(int, float, str),
+        })],
+    })
+    hass.services.async_register(DOMAIN, MONTH_ESTIMATE_ACTION, estimate_month, schema=month_schema,
+                                 supports_response=SupportsResponse.ONLY)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -85,6 +107,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await entry.runtime_data.async_shutdown()
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if not hass.data.get(DOMAIN):
-        for action in ("start", "set_target", "stop", "follow_helpers"):
+        for action in (*COMMAND_ACTIONS, MONTH_ESTIMATE_ACTION):
             hass.services.async_remove(DOMAIN, action)
         hass.data.pop(DOMAIN, None)

@@ -23,6 +23,8 @@ WARNINGS={
  'prices_missing':'De prijsbron ontbreekt. Manual wacht; Green mag doorlopen.',
  'prices_unavailable':'Enever is niet beschikbaar; alleen zelfstandig Green-laden is toegestaan.',
  'export_price_unknown_cost_estimate_incomplete':'Terugleverprijs ontbreekt; kosten zijn nog niet volledig te bepalen.',
+ 'zonneplan_negative_export_rule_conflict':'De Zonneplan-regels geven bij een negatief kwartier geen eenduidige terugleverprijs.',
+ 'zonneplan_negative_export_before_monthly_settlement':'Een negatieve kwartiervergoeding staat vóór de Zonneplan-maandcorrectie.',
  'forecast_stale_ignored':'Zonneprognose is verouderd en telt niet mee.',
  'forecast_invalid_ignored':'Zonneprognose is niet bruikbaar.',
  'native_vehicle_identity_ambiguous':'De actieve auto is niet eenduidig vast te stellen.',

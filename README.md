@@ -48,12 +48,43 @@ Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie
 voor de laadpaal en afzonderlijke voertuigen als subconfiguraties.
 
-Zonneplan gebruikt de bestaande all-in prijs voor afname. Voor teruglevering
-vanaf 1 januari 2027 kun je onder **Tariefinstellingen** ook de Enever-sensor
-**Stroomprijs Beursprijs** koppelen. Een mogelijke wettelijke kwartierbodem
-wordt als onzeker gemeld zolang de combinatie met de Zonnebonus niet bevestigd is.
-De terugleververgelijking gebruikt kwartierprijzen. Grovere afnameprijzen
-blijven bruikbaar voor laden op netstroom.
+Zonneplan gebruikt de bestaande all-in prijs voor afname. Koppel voor de
+terugleververgelijking vanaf 1 januari 2027 onder **Tariefinstellingen** de
+Enever-sensor **Stroomprijs Beursprijs**, met kale kwartierprijzen in EUR/kWh.
+Grovere afnameprijzen blijven bruikbaar voor laden op netstroom.
+
+Van 2027 tot en met 2029 gebruikt AdaptiveCharge de [kwartierbodem uit artikel 7.3][zp-2027]
+van 50% van het kale afnametarief, inclusief inkoopvergoeding en exclusief
+energiebelasting en btw. AdaptiveCharge toetst de kwartierbodem op de
+terugleververgoeding vóór btw. Voor de laadplanning vermenigvuldigt het de
+uitkomst eenmaal met de bestaande btw-factor en vergelijkt die met de all-in
+afnameprijs. Met de [Zonnebonus][zp-bonus] tellen de
+inkoopvergoeding en 10% beide mee binnen 7.500 kWh per kalenderjaar en de zonuren
+in De Bilt. De 10% geldt bij een positieve som van beursprijs en inkoopvergoeding.
+Schakel de bonus alleen in met een geschikte terugleverbron en jaarteller.
+De planning telt alleen de bonusruimte mee die, gegeven die teller en het
+ingestelde maximale terugleververmogen, zeker beschikbaar is. Bij gemengde
+PV- en batterijexport is de feitelijke herkomst bepalend voor de bonus.
+
+Negatieve kwartierbedragen behouden hun teken. Als de bodem of bonus een
+negatieve beursprijs tot nul of hoger zou brengen, markeert AdaptiveCharge
+dat kwartier als onzeker omdat Zonneplan ook negatieve kwartiervergoeding
+voorschrijft. Bekende kwartieren en afnameplanning blijven bruikbaar.
+Een geplande economische pauze vraagt ook een bekende prijs voor de
+geselecteerde zonnestroom waarmee de planner die pauze vergelijkt.
+Geplande kosten vergelijken kwartierprijzen vóór maandafrekening.
+
+De read-only actie `adaptive_charge_preview.estimate_zonneplan_month` schat
+de maandcorrectie met complete, gemeten gegevens. Geef `month` in `YYYY-MM`
+en `quarters` als lijst met `start` (ISO-tijd met tijdzone), `export_kwh`
+en de positieve of negatieve prijs `rate_eur_kwh` vóór maandcorrectie op dezelfde
+geldgrondslag. Geef ook nul-exportkwartieren op, waar de prijs mag ontbreken.
+De actie geeft het bedrag vóór correctie, de correctie naar minimaal nul en het
+volumegewogen gemiddelde. Gebruik voor onduidelijke kwartieren een door de
+leverancier bevestigd tarief. AdaptiveCharge leest geen facturen in.
+
+[zp-2027]: https://zonneplan-site.s3.amazonaws.com/uploads/2026/11/product-voorwaarden-dynamisch.pdf#page=4
+[zp-bonus]: https://www.zonneplan.nl/energie/zonnebonus
 
 
 Deze beta behoudt het domein `adaptive_charge_preview` voor een gewone update van

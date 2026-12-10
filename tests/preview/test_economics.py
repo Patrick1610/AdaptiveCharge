@@ -15,7 +15,7 @@ from custom_components.adaptive_charge_preview.core.economics import economic_pl
 from custom_components.adaptive_charge_preview.core.models import Tariff
 from custom_components.adaptive_charge_preview.coordinator import PreviewCoordinator
 from custom_components.adaptive_charge_preview.sources import planning_capacity, price_rows
-from custom_components.adaptive_charge_preview.tariffs import export_is_known, export_tariffs
+from custom_components.adaptive_charge_preview.tariffs import estimate_zonneplan_month, export_is_known, export_tariffs
 from .test_control import close, controlled, fast_feedback, tick
 
 ZONE = ZoneInfo("Europe/Amsterdam")
@@ -420,23 +420,25 @@ async def test_zonneplan_2027_both_bonus_components_require_daylight_and_headroo
 
 
 @pytest.mark.asyncio
-async def test_possible_quarter_floor_does_not_invent_zero_or_disable_ai_import_plan(tmp_path):
+async def test_negative_floor_and_conflict_do_not_disable_ai_import_plan(tmp_path):
     hass, coordinator, _, _ = await controlled(tmp_path)
     try:
         start = YEAR_CHANGE
         prices = [Tariff(start, start + 900, .10, solar_kw=1), Tariff(start + 900, start + 1800, .35)]
-        set_market_prices(hass, (start, -.03), (start + 900, .10))
+        set_market_prices(hass, (start, -.03), (start + 900, -.01))
         config = {"export_contract": "zonneplan", "zonneplan_market_price_entity": "sensor.enever_market"}
         rows, warnings = export_tariffs(hass, prices, config, start)
-        assert "zonneplan_quarter_floor_unconfirmed" in warnings
+        assert "zonneplan_negative_export_before_monthly_settlement" in warnings
+        assert "zonneplan_negative_export_rule_conflict" in warnings
         assert not export_is_known(warnings)
-        assert rows[0].sell == pytest.approx(-.0363)
+        assert rows[0].sell == pytest.approx(-.00675 * 1.21) and rows[0].sell_known
+        assert rows[1].sell == pytest.approx(-.01 * 1.21) and not rows[1].sell_known
         object.__setattr__(coordinator.entry, "data", MappingProxyType({
             **coordinator.entry.data, "economic_enabled": True, "enphase_profile": "ai_optimisation",
         }))
         deadline = start + 1800
         old = coordinator._plan(start, deadline, 1, 0, prices, 11, None, True)
-        new = coordinator._plan(start, deadline, 1, 0, rows, 11, None, False)
+        new = coordinator._plan(start, deadline, 1, 0, rows, 11, None, True)
         assert old == new
         assert sum(window.additional_kwh for window in new.windows) == pytest.approx(1)
     finally:
@@ -452,9 +454,121 @@ async def test_zonneplan_2027_hourly_import_retains_cost_and_reports_interval_mi
         config = {"export_contract": "zonneplan", "zonneplan_market_price_entity": "sensor.enever_market"}
         prices = [Tariff(start, start + 3600, .35)]
         rows, warnings = export_tariffs(hass, prices, config, start)
-        assert rows == prices
+        assert rows == [replace(prices[0], sell_known=False)]
         assert warnings == ["zonneplan_export_requires_quarter_prices"]
         assert not export_is_known(warnings)
+    finally:
+        await close(hass, coordinator)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("year,expected", [(2027, .01075), (2030, .005)])
+async def test_zonneplan_quarter_floor_changes_at_2030_boundary(tmp_path, year, expected):
+    hass, coordinator, _, _ = await controlled(tmp_path)
+    try:
+        start = datetime(year, 1, 1, tzinfo=ZONE).timestamp()
+        set_market_prices(hass, (start, .005), (start + 900, .005))
+        config = {"export_contract": "zonneplan", "zonneplan_market_price_entity": "sensor.enever_market"}
+        rows, warnings = export_tariffs(hass, [Tariff(start, start + 900, .45)], config, start)
+        assert rows[0].buy == .45
+        assert rows[0].sell_known and rows[0].sell == pytest.approx(expected * 1.21)
+        assert not warnings
+    finally:
+        await close(hass, coordinator)
+
+
+@pytest.mark.asyncio
+async def test_partial_annual_bonus_uses_only_guaranteed_volume(tmp_path):
+    hass, coordinator, _, _ = await controlled(tmp_path)
+    try:
+        noon = DAY + 12 * 3600
+        set_market_prices(hass, (noon, .10), (noon + 900, .10))
+        hass.states.async_set("sensor.export_ytd", 7499.5, {"unit_of_measurement": "kWh", "year": 2027})
+        object.__setattr__(hass.states.get("sensor.export_ytd"), "last_reported", datetime.fromtimestamp(noon, timezone.utc))
+        config = {"export_contract": "zonneplan", "zonneplan_market_price_entity": "sensor.enever_market",
+                  "zonneplan_bonus_eligible": True, "bonus_export_ytd_entity": "sensor.export_ytd", "maximum_export_kw": 4}
+        rows, warnings = export_tariffs(hass, [Tariff(noon, noon + 900, .25, solar_kw=4)], config, noon)
+        assert [(r.start, r.end) for r in rows] == [(noon, noon + 450), (noon + 450, noon + 900)]
+        assert [r.sell for r in rows] == pytest.approx([.12815 * 1.21, .10 * 1.21])
+        assert sum(r.sell * (r.end - r.start) * 4 / 3600 for r in rows) == pytest.approx(.114075 * 1.21)
+        assert warnings == ["zonnebonus_headroom_unconfirmed_using_base_export"]
+    finally:
+        await close(hass, coordinator)
+
+
+def test_unknown_quarter_does_not_disable_known_idle_policy_or_affect_grid_cost():
+    rows = [Tariff(DAY + i * 900, DAY + (i + 1) * 900, .20, .30) for i in range(96)]
+    rows[1] = replace(rows[1], sell_known=False)
+    assert idle_green_policy(rows, DAY, ZONE.key, enabled=True, export_known=True)["pause"]
+    assert not idle_green_policy(rows, DAY + 900, ZONE.key, enabled=True, export_known=True)["pause"]
+    result = economic_plan(DAY, DAY + 3600, 1, 0, rows, reserve_min=0, export_known=True)
+    assert result.cost == pytest.approx(.20)
+    assert not any(w.start < DAY + 1800 and w.end > DAY + 900 for w in result.pause_windows)
+
+
+def test_unknown_selected_solar_cost_cannot_justify_an_economic_pause():
+    rows = [
+        Tariff(DAY, DAY + 900, .12, .02, solar_kw=4),
+        Tariff(DAY + 900, DAY + 1800, .50, .50),
+        Tariff(DAY + 1800, DAY + 2700, .50, .50),
+    ]
+    args = {"reserve_min": 0, "export_known": True}
+    priced = economic_plan(DAY, DAY + 2700, 2.75, 0, rows, **args)
+    assert priced.pause_windows
+    rows[0] = replace(rows[0], sell_known=False)
+    uncertain = economic_plan(DAY, DAY + 2700, 2.75, 0, rows, **args)
+    assert uncertain.windows[0].kwh == pytest.approx(2.75)
+    assert uncertain.cost is None
+    assert not uncertain.pause_windows
+
+
+def month_quarters(month, following):
+    """Supply complete UTC-unique rows for a local calendar month."""
+    begin = int(datetime.fromisoformat(month + "-01").replace(tzinfo=ZONE).timestamp())
+    end = int(datetime.fromisoformat(following + "-01").replace(tzinfo=ZONE).timestamp())
+    return [{"start": datetime.fromtimestamp(t, ZONE).isoformat(), "export_kwh": 0}
+            for t in range(begin, end, 900)]
+
+
+@pytest.mark.parametrize("month,following,total", [("2027-03", "2027-04", 0), ("2027-10", "2027-11", .10)])
+def test_monthly_export_weighted_once_after_signed_quarters(month, following, total):
+    quarters = month_quarters(month, following)
+    quarters[0].update(export_kwh=10, rate_eur_kwh=-.03)
+    quarters[-1].update(export_kwh=5, rate_eur_kwh=.04 if not total else .08)
+    result = estimate_zonneplan_month(month, quarters)
+    assert result["export_kwh"] == 15
+    assert result["estimated_total_eur"] == pytest.approx(total)
+    assert result["average_eur_kwh"] == pytest.approx(total / 15)
+    assert result["adjustment_eur"] == pytest.approx(.10 if not total else 0)
+
+
+def test_monthly_export_rejects_missing_duplicate_wrong_month_and_missing_rate():
+    month = "2027-12"
+    quarters = month_quarters(month, "2028-01")
+    for incomplete in (quarters[1:], [quarters[1], *quarters[1:]], [*quarters[:-1], {"start": "2028-01-01T00:00:00+01:00", "export_kwh": 0}]):
+        with pytest.raises(ValueError):
+            estimate_zonneplan_month(month, incomplete)
+    quarters[0]["export_kwh"] = 1
+    with pytest.raises(ValueError, match="signed rate"):
+        estimate_zonneplan_month(month, quarters)
+
+
+@pytest.mark.asyncio
+async def test_monthly_export_home_assistant_action_is_read_only(tmp_path):
+    from custom_components.adaptive_charge_preview import _register_actions
+
+    hass, coordinator, _, calls = await controlled(tmp_path)
+    try:
+        _register_actions(hass)
+        quarters = month_quarters("2027-01", "2027-02")
+        quarters[0].update(export_kwh=1, rate_eur_kwh=-.02)
+        result = await hass.services.async_call(
+            "adaptive_charge_preview", "estimate_zonneplan_month",
+            {"month": "2027-01", "quarters": quarters}, blocking=True, return_response=True,
+        )
+        assert result["estimated_total_eur"] == 0
+        assert result["adjustment_eur"] == pytest.approx(.02)
+        assert calls == []
     finally:
         await close(hass, coordinator)
 

@@ -19,6 +19,7 @@ class _Slot:
     incremental_power: float
     chosen: float = 0.0
     chosen_start: float | None = None
+    sell_known: bool = True
 
 
 def _slots(rows: list[Tariff], start: float, end: float, power: float) -> list[_Slot]:
@@ -34,7 +35,7 @@ def _slots(rows: list[Tariff], start: float, end: float, power: float) -> list[_
         while a < b:
             stop = min(b, (int(a // 900) + 1) * 900)
             solar = min(power, max(0.0, row.solar_kw))
-            result.append(_Slot(a, stop, row.buy, row.sell, solar, power - solar))
+            result.append(_Slot(a, stop, row.buy, row.sell, solar, power - solar, sell_known=row.sell_known))
             a = stop
     return result
 
@@ -235,10 +236,12 @@ def plan(now: float, departure: float | None, needed: float, band: float, rows: 
             slot.chosen = slot.end - slot.start
         windows = _windows(urgent, power)
         solar = sum(s.solar * s.chosen / 3600 for s in urgent)
-        green_cost = sum(s.solar * s.chosen / 3600 * s.sell for s in urgent)
+        green_cost = (sum(s.solar * s.chosen / 3600 * s.sell for s in urgent)
+                      if all(s.sell_known or not s.solar for s in urgent) else None)
         shortfall = max(0, needed - sum(w.kwh for w in windows))
         warnings = ("departure_energy_shortfall",) if shortfall > EPSILON_KWH else ()
-        return Plan("Manual", "departure_urgency", needed, tuple(windows), solar, cost=green_cost+sum(w.cost for w in windows), warnings=warnings, green_cost=green_cost, shortfall_kwh=shortfall)
+        cost = green_cost + sum(w.cost for w in windows) if green_cost is not None else None
+        return Plan("Manual", "departure_urgency", needed, tuple(windows), solar, cost=cost, warnings=warnings, green_cost=green_cost, shortfall_kwh=shortfall)
     solar = sum(s.solar * (s.end - s.start) / 3600 for s in slots)
     left = max(0.0, needed - solar)
     for slot in sorted(slots, key=lambda s: (s.buy, s.start)):
@@ -270,4 +273,7 @@ def plan(now: float, departure: float | None, needed: float, band: float, rows: 
     reason = "selected_boost_window" if mode == "Manual" else "green_between_boost_windows"
     if not windows:
         reason = "small_remainder_within_tolerance" if omitted else "expected_green_sufficient"
-    return Plan(mode, reason, needed, tuple(windows), min(needed, solar), omitted, solar_cost + extra_cost, tuple(dict.fromkeys(warnings)), green_cost=solar_cost, shortfall_kwh=left)
+    if any(not s.sell_known and s.solar for s in slots):
+        solar_cost = None
+    cost = solar_cost + extra_cost if solar_cost is not None else None
+    return Plan(mode, reason, needed, tuple(windows), min(needed, solar), omitted, cost, tuple(dict.fromkeys(warnings)), green_cost=solar_cost, shortfall_kwh=left)

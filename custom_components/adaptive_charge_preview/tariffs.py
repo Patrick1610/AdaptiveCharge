@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime
+from math import fsum
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -19,7 +20,8 @@ ZONNEPLAN_FEE_EX_VAT = .0165
 ZONNEPLAN_QUARTER_SECONDS = 900
 ZONNEPLAN_MINIMUM_SHARE = .50
 ZONNEPLAN_ZONE = ZoneInfo("Europe/Amsterdam")
-ZONNEPLAN_2027 = datetime(2027, 1, 1, tzinfo=ZONNEPLAN_ZONE).timestamp()
+ZONNEPLAN_CONTRACT_YEAR = 2027
+ZONNEPLAN_2027 = datetime(ZONNEPLAN_CONTRACT_YEAR, 1, 1, tzinfo=ZONNEPLAN_ZONE).timestamp()
 ZONNEPLAN_FLOOR_END = datetime(2030, 1, 1, tzinfo=ZONNEPLAN_ZONE).timestamp()
 # Zonneplan defines bonus daylight by De Bilt, irrespective of the HA location.
 DE_BILT = Observer(latitude=52.10, longitude=5.18)
@@ -28,7 +30,7 @@ UNKNOWN_EXPORT_WARNINGS = frozenset({
     "export_contract_tax_unconfirmed",
     "export_contract_tax_expired",
     "zonneplan_market_price_unknown",
-    "zonneplan_quarter_floor_unconfirmed",
+    "zonneplan_negative_export_rule_conflict",
     "zonneplan_export_requires_quarter_prices",
 })
 
@@ -54,6 +56,20 @@ def _market_quarters(hass: Any, entity_id: str | None) -> dict[float, float]:
     step = ZONNEPLAN_QUARTER_SECONDS
     return {start: price for start, price in quotes.items()
             if price is not None and (quotes.get(start - step) is not None or quotes.get(start + step) is not None)}
+
+
+def _quarter_export(quote: float, bonus: float, start: float) -> tuple[float, bool]:
+    """Apply the floor to total compensation on a common ex-VAT basis.
+
+    The contract also says a negative market quarter has negative compensation.
+    A zero or positive result at a negative quote needs supplier confirmation.
+    """
+    total = quote + bonus
+    if start < ZONNEPLAN_FLOOR_END:
+        total = max(total, ZONNEPLAN_MINIMUM_SHARE * (quote + ZONNEPLAN_FEE_EX_VAT))
+    if quote < 0 <= total:
+        return quote * ZONNEPLAN_VAT_FACTOR, False
+    return total * ZONNEPLAN_VAT_FACTOR, True
 
 
 def export_tariffs(hass: Any, rows: list[Tariff], config: dict[str, Any], now: float) -> tuple[list[Tariff], list[str]]:
@@ -84,6 +100,8 @@ def export_tariffs(hass: Any, rows: list[Tariff], config: dict[str, Any], now: f
                              -60 <= now-counter.last_reported.timestamp() <= 36*3600)
     maximum = finite(config.get("maximum_export_kw", 22))
     allowance = max(0, ZONNEPLAN_BONUS_CAP_KWH-used) if confirmed_counter else None
+    sample = counter.last_reported.timestamp() if confirmed_counter else now
+    guaranteed_until = sample + allowance / maximum * 3600 if allowance is not None and maximum is not None and 0 < maximum <= 100 else None
     entitled = config.get("zonneplan_bonus_eligible") is True
     days = {}
     result = []
@@ -97,28 +115,23 @@ def export_tariffs(hass: Any, rows: list[Tariff], config: dict[str, Any], now: f
             if new_contract:
                 # Export planning only needs live and forward market intervals.
                 if row.end <= now:
-                    result.append(row)
+                    result.append(replace(row, sell_known=False))
                     continue
                 quarter = int(row.start // ZONNEPLAN_QUARTER_SECONDS) * ZONNEPLAN_QUARTER_SECONDS
                 if row.end > quarter + ZONNEPLAN_QUARTER_SECONDS:
                     warnings.append("zonneplan_export_requires_quarter_prices")
-                    result.append(row)
+                    result.append(replace(row, sell_known=False))
                     continue
                 quote = market.get(quarter)
                 if quote is None:
                     warnings.append("zonneplan_market_price_unknown")
-                    result.append(row)
+                    result.append(replace(row, sell_known=False))
                     continue
-                base = quote * ZONNEPLAN_VAT_FACTOR
-                rebate = ZONNEPLAN_FEE_EX_VAT * ZONNEPLAN_VAT_FACTOR
-                if row.start < ZONNEPLAN_FLOOR_END and quote < ZONNEPLAN_MINIMUM_SHARE * (quote + ZONNEPLAN_FEE_EX_VAT):
-                    # The quarterly minimum can bind here. Its interaction with
-                    # the bonus is not specified in the published examples.
-                    warnings.append("zonneplan_quarter_floor_unconfirmed")
+                base, rebate = quote, ZONNEPLAN_FEE_EX_VAT
             elif not legacy_confirmed or expires < datetime.fromtimestamp(row.end - .001, ZONNEPLAN_ZONE).date():
                 if row.end > now:
                     warnings.append("export_contract_tax_expired" if legacy_confirmed else "export_contract_tax_unconfirmed")
-                result.append(row)
+                result.append(replace(row, sell_known=False))
                 continue
             else:
                 base = row.buy - tax - import_fee + export_fee
@@ -132,14 +145,16 @@ def export_tariffs(hass: Any, rows: list[Tariff], config: dict[str, Any], now: f
                     setting = get_astral_event_date(hass, "sunset", day)
                 days[day] = (rise.timestamp(), setting.timestamp()) if rise and setting else None
             daylight = days[day]
-            cuts = sorted({row.start, row.end, *(value for value in (daylight or ()) if row.start < value < row.end)})
-            # Worst-case export since the actual counter sample, not planned
-            # export: a plan can never spend or reset the real annual allowance.
-            sample = counter.last_reported.timestamp() if confirmed_counter else now
+            cuts = {row.start, row.end, *(value for value in (daylight or ()) if row.start < value < row.end)}
+            # The physical export ceiling gives a guaranteed part of an interval.
+            # An estimate cannot spend the real counter or assume next year's balance.
+            if new_contract and entitled and day.year == year and guaranteed_until is not None and daylight:
+                if max(row.start, daylight[0]) < guaranteed_until < min(row.end, daylight[1]):
+                    cuts.add(guaranteed_until)
+            cuts = sorted(cuts)
             for start, end in zip(cuts, cuts[1:]):
                 in_day = bool(daylight and daylight[0] <= start < daylight[1])
-                headroom = (day.year == year and allowance is not None and maximum is not None
-                            and 0 < maximum <= 100 and allowance >= maximum * max(0, end - sample) / 3600)
+                headroom = day.year == year and bool(allowance) and guaranteed_until is not None and end <= guaranteed_until
                 bonus = 0.0
                 if entitled and in_day and (rebate or base > 0):
                     if headroom:
@@ -147,10 +162,61 @@ def export_tariffs(hass: Any, rows: list[Tariff], config: dict[str, Any], now: f
                     elif allowance != 0:
                         warnings.append("zonnebonus_counter_unknown_using_base_export" if allowance is None
                                         else "zonnebonus_headroom_unconfirmed_using_base_export")
-                result.append(replace(row, start=start, end=end, sell=base + bonus))
+                sell, known = _quarter_export(base, bonus, start) if new_contract else (base + bonus, True)
+                if not known:
+                    warnings.append("zonneplan_negative_export_rule_conflict")
+                elif new_contract and sell < 0:
+                    warnings.append("zonneplan_negative_export_before_monthly_settlement")
+                result.append(replace(row, start=start, end=end, sell=sell, sell_known=known))
     return result, list(dict.fromkeys(warnings))
 
 
 def export_is_known(warnings: list[str]) -> bool:
     """A conservative, disclosed bonus base still has a valid export value."""
     return UNKNOWN_EXPORT_WARNINGS.isdisjoint(warnings)
+
+
+def estimate_zonneplan_month(month: str, quarters: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply the monthly zero floor to complete, measured and pre-priced export."""
+    try:
+        start = datetime.fromisoformat(f"{month}-01").replace(tzinfo=ZONNEPLAN_ZONE)
+    except ValueError as exc:
+        raise ValueError("Use a calendar month in YYYY-MM format") from exc
+    if start.year < ZONNEPLAN_CONTRACT_YEAR or start.strftime("%Y-%m") != month:
+        raise ValueError("Use a calendar month from January 2027 in YYYY-MM format")
+    stop = start.replace(year=start.year + 1, month=1) if start.month == 12 else start.replace(month=start.month + 1)
+    expected = set(range(int(start.timestamp()), int(stop.timestamp()), ZONNEPLAN_QUARTER_SECONDS))
+    measured = []
+    signed_amounts = []
+    for row in quarters:
+        try:
+            time = datetime.fromisoformat(row["start"])
+        except ValueError as exc:
+            raise ValueError("Quarter start must be an ISO timestamp with an offset") from exc
+        if time.utcoffset() is None:
+            raise ValueError("Quarter start must be an ISO timestamp with an offset")
+        quarter = time.timestamp()
+        if quarter not in expected:
+            raise ValueError("Each quarter of the selected month must appear exactly once")
+        expected.remove(quarter)
+        kwh = finite(row["export_kwh"])
+        rate = finite(row.get("rate_eur_kwh"))
+        if kwh is None or kwh < 0 or kwh > 0 and rate is None:
+            raise ValueError("Use non-negative measured export and a signed rate for each exported quarter")
+        measured.append(kwh)
+        signed_amounts.append(kwh * rate if kwh else 0.0)
+    if expected:
+        raise ValueError("The monthly calculation needs every quarter, including zero export")
+    volume = fsum(measured)
+    raw = fsum(signed_amounts)
+    if finite(raw) is None or finite(volume) is None:
+        raise ValueError("Invalid monthly export amount")
+    total = max(0.0, raw)
+    return {
+        "month": month,
+        "export_kwh": volume,
+        "before_adjustment_eur": raw,
+        "adjustment_eur": total - raw,
+        "estimated_total_eur": total,
+        "average_eur_kwh": total / volume if volume else None,
+    }
