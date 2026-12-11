@@ -39,8 +39,8 @@ def test_full_rolling_window_excludes_the_current_quarter_and_accepts_negative_p
 
 
 @pytest.mark.parametrize("average,current,amps", [
-    (.40, .40, 0), (.40, .39, 8), (.40, .30, 8), (.40, .299, 16),
-    (-.04, -.04, 0), (-.04, -.05, 8), (-.04, -.051, 16), (0, -.01, 16),
+    (.40, .40, 0), (.40, .39, 6), (.40, .30, 6), (.40, .299, 16),
+    (-.04, -.04, 0), (-.04, -.05, 6), (-.04, -.051, 16), (0, -.01, 16),
 ])
 def test_price_thresholds(average, current, amps):
     quarter = 1_800_000_000
@@ -104,14 +104,17 @@ async def idle_charger(tmp_path, *, ai: bool):
 
 
 @pytest.mark.asyncio
-async def test_half_power_is_set_before_manual_and_an_expensive_quarter_holds_the_outlet_off(tmp_path):
+@pytest.mark.parametrize("setting,expected", [(None, 6), (10, 10)])
+async def test_reduced_current_is_set_before_manual_and_expensive_quarter_holds_outlet_off(tmp_path, setting, expected):
     hass, c, _, calls = await idle_charger(tmp_path, ai=True)
     try:
+        if setting is not None:
+            object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "rolling_reduced_amps": setting}))
         prices(hass, .25)
         await tick(c)
-        assert calls == [("limit", 8)]
+        assert calls == [("limit", expected)]
         await tick(c, 4)
-        assert calls == [("limit", 8), ("mode", "Manual"), ("capped_start", 8)]
+        assert calls == [("limit", expected), ("mode", "Manual"), ("capped_start", expected)]
         prices(hass, .40)
         await tick(c, 5)
         assert calls[-2:] == [("switch", "off"), ("limit", 16)]
@@ -121,7 +124,33 @@ async def test_half_power_is_set_before_manual_and_an_expensive_quarter_holds_th
         assert calls[-1] == ("capped_start", 16)
         prices(hass, .24)
         await tick(c, 6)
-        assert calls[-2:] == [("switch", "off"), ("capped_start", 8)]
+        assert calls[-2:] == [("switch", "off"), ("capped_start", expected)]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_restart_replaces_the_old_eight_amp_lease_with_the_new_default(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        old_data = c.entry.data
+        object.__setattr__(c.entry, "data", MappingProxyType({**old_data, "rolling_reduced_amps": 8}))
+        prices(hass, .25)
+        await tick(c, 4)
+        assert calls[-1] == ("capped_start", 8)
+        stored = c._store_data()
+        await c.async_shutdown()
+        object.__setattr__(c.entry, "data", old_data)
+        c = PreviewCoordinator(hass, c.entry)
+        c.store.async_load = AsyncMock(return_value=stored)
+        c.store.async_save = AsyncMock()
+        c.store.async_delay_save = Mock()
+        c.async_request_refresh = AsyncMock()
+        await c.async_initialize()
+        result = await tick(c, 8)
+        assert calls[-3:] == [("switch", "off"), ("limit", 16), ("capped_start", 6)]
+        assert result["rolling_price_policy"]["reduced_amps"] == 6
+        assert c.control.price_charge["amps"] == 6 and not c.sessions
     finally:
         await close(hass, c)
 
@@ -143,7 +172,7 @@ async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tm
         hass.services.async_register("select", "select_option", uncommanded_power)
         prices(hass, .25)
         await tick(c, 8)
-        assert calls == [("limit", 8), ("switch", "off"), ("limit", 16)]
+        assert calls == [("limit", 6), ("switch", "off"), ("limit", 16)]
         assert c.control.idle_blocked and c.control.price_charge["phase"] == "parked"
         assert c.control.price_charge_audit == "price_charge_amps_exceeded"
     finally:
@@ -155,7 +184,7 @@ async def test_capped_start_is_not_cancelled_when_a_new_report_still_shows_old_a
     hass, c, _, calls = await idle_charger(tmp_path, ai=True)
     try:
         # A reduced planning power does not establish a single-phase supply.
-        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "power_kw": 3.68}))
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "power_kw": 3.68, "rolling_reduced_amps": 8}))
         prices(hass, .20)
         await tick(c, 4)
         prices(hass, .40)
@@ -230,7 +259,7 @@ async def test_fallback_power_alone_does_not_prove_overcurrent(tmp_path):
         hass.states.async_set("sensor.hw_power", "unavailable")
         hass.states.async_set("sensor.fallback_power", 11, {"unit_of_measurement": "kW"})
         await tick(c, 4)
-        assert calls[-1] == ("capped_start", 8)
+        assert calls[-1] == ("capped_start", 6)
         assert not c.control.idle_blocked
     finally:
         await close(hass, c)
@@ -273,7 +302,7 @@ async def test_unconfirmed_amps_restore_is_not_repeated_and_cannot_prevent_unplu
         assert calls[-1] == ("mode", "Smart")
         assert c.control.price_charge is None
         assert c.control.price_amps_audit == {"reason": "price_charge_amps_restore_timeout",
-            "entity_id": CHARGING_AMPS, "written_amps": 8, "previous_amps": 16}
+            "entity_id": CHARGING_AMPS, "written_amps": 6, "previous_amps": 16}
     finally:
         await close(hass, c)
 
@@ -313,7 +342,7 @@ async def test_restoring_current_waits_for_enphase_report_after_physical_stop(tm
         prices(hass, .40)
         await tick(c, 4)
         assert calls[-1] == ("switch", "off")
-        assert hass.states.get(CHARGING_AMPS).state == "8"
+        assert hass.states.get(CHARGING_AMPS).state == "6"
         hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
         await tick(c, 4)
         assert calls[-1] == ("limit", 16)

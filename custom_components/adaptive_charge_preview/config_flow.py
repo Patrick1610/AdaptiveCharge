@@ -11,13 +11,15 @@ from homeassistant.helpers import selector
 from homeassistant.helpers import entity_registry as er
 import voluptuous as vol
 
-from .const import AI_OPTIMISATION, DEFAULT_ROLLING_PRICE_HOURS, DOMAIN, MAX_ROLLING_PRICE_HOURS, SELF_CONSUMPTION
+from .const import (AI_OPTIMISATION, DEFAULT_ROLLING_PRICE_HOURS, DEFAULT_ROLLING_REDUCED_AMPS, DOMAIN,
+                    MAX_ROLLING_CHARGE_AMPS, MAX_ROLLING_PRICE_HOURS, MIN_ROLLING_CHARGE_AMPS, SELF_CONSUMPTION)
+from .core.economics import rolling_reduced_amps
 from .core.models import finite
 from .sources import SourceBindingError, charger_settings, uses_plug_identity, validate_source_bindings
 
 
 CHARGER_SECTIONS = {
-    "price_source": ("price_entity", "rolling_price_hours"),
+    "price_source": ("price_entity", "rolling_price_hours", "rolling_reduced_amps"),
     "charger_connections": (
         "meter_entity", "plug_entity",
         "control_mode_entity", "charger_switch_entity", "control_feedback_entity",
@@ -142,6 +144,10 @@ def charger_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
         selector.NumberSelectorConfig(min=0, max=MAX_ROLLING_PRICE_HOURS, step=1,
                                       mode=selector.NumberSelectorMode.BOX, unit_of_measurement="h")
     )
+    fields[vol.Required("rolling_reduced_amps", default=data.get("rolling_reduced_amps", DEFAULT_ROLLING_REDUCED_AMPS))] = selector.NumberSelector(
+        selector.NumberSelectorConfig(min=MIN_ROLLING_CHARGE_AMPS, max=MAX_ROLLING_CHARGE_AMPS, step=1,
+                                      mode=selector.NumberSelectorMode.BOX, unit_of_measurement="A")
+    )
     fields[vol.Required("early_offset_cents", default=data.get("early_offset_cents",0))] = selector.NumberSelector(selector.NumberSelectorConfig(min=0,max=100,step=.1,mode=selector.NumberSelectorMode.BOX,unit_of_measurement="ct/kWh"))
     fields[vol.Required("export_contract", default=data.get("export_contract", "unknown"))] = selector.SelectSelector(
         selector.SelectSelectorConfig(options=["unknown", "column", "zonneplan"], translation_key="export_contract")
@@ -199,6 +205,7 @@ def charger_data(user_input: dict[str, Any], stored: dict[str, Any]) -> dict[str
         for name in cleared:
             data.pop(name, None)
     if "price_source" in user_input:
+        data.setdefault("rolling_reduced_amps", DEFAULT_ROLLING_REDUCED_AMPS)
         if not data.get("price_entity"):
             data.pop("rolling_price_hours", None)
         elif data.get("price_interval_min", 15) == 15:
@@ -215,6 +222,8 @@ def charger_source_errors(hass: Any, data: dict[str, Any]) -> dict[str, str]:
         not data.get("price_entity") or hours != int(hours) or data.get("price_interval_min", 15) != 15
     ):
         errors.setdefault("base", "rolling_price_source_required")
+    if rolling_reduced_amps(data.get("rolling_reduced_amps", DEFAULT_ROLLING_REDUCED_AMPS)) is None:
+        errors.setdefault("base", "rolling_reduced_amps_invalid")
     return errors
 
 
@@ -248,7 +257,7 @@ class PreviewConfigFlow(ConfigFlow, domain=DOMAIN):
     """Create a separately installed observer keyed by its charger meter."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     @classmethod
     @callback

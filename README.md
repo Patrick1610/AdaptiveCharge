@@ -15,8 +15,9 @@ houdt voorrang. Zie [economische planning](docs/ECONOMISCHE_PLANNING.md).
 Met [**Goedkoop laden zonder opdracht**](docs/CONTROL.md#goedkoop-laden-zonder-opdracht)
 kan een aangesloten auto automatisch laden als de all-in kwartierprijs onder het
 rollende gemiddelde ligt. Het standaardvenster is 168 uur (7 dagen). Een Enphase
-IQ EV Charger krijgt maximaal 8 A, of maximaal 16 A zodra de prijs meer dan 25%
-onder het gemiddelde ligt. De hoofdschakelaar en autolimiet blijven gelden.
+IQ EV Charger krijgt standaard maximaal 6 A, instelbaar onder **Elektriciteitsprijs**.
+Meer dan 25% onder het gemiddelde krijgt de paal maximaal 16 A. De hoofdschakelaar
+en autolimiet blijven gelden.
 
 Zonder bruikbare prijzen plant hij één aaneengesloten blok dat eindigt bij vertrek.
 Drie uur laden voor 06:15 begint dan om 03:15, zonder extra prijsplanreserve.
@@ -51,7 +52,7 @@ dezelfde aansluiting uit. De maximale Manual-laadtijd geldt per opdracht.
 
 Voeg `Patrick1610/AdaptiveCharge` zo nodig toe als custom repository van het type
 **Integration**. Zet bij die repository **Show beta versions** aan, open opnieuw
-downloaden en kies expliciet `v5.3.0b2`. Met beta's ingeschakeld biedt HA Marketplace ook
+downloaden en kies expliciet `v5.3.0b3`. Met beta's ingeschakeld biedt HA Marketplace ook
 latere beta's aan; gebruik geen onbedoelde automatische upgrade.
 Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie

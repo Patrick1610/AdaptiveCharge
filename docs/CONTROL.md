@@ -247,9 +247,11 @@ prijsconfiguratie opslaat.
 
 Met de hoofdschakelaar aan kan een aangesloten auto laden zodra de all-in prijs
 van het lopende kwartier strikt onder het gemiddelde ligt. De Enphase IQ EV
-Charger krijgt een laadstroom van maximaal 8 A, of maximaal 16 A zodra de prijs
-meer dan 25% onder het gemiddelde ligt. AdaptiveCharge trekt hiervoor 25% van de
-absolute waarde van het gemiddelde af, ook bij een negatief gemiddelde. De paal
+Charger krijgt standaard maximaal 6 A. Stel onder **Elektriciteitsprijs** de
+**Laadstroom bij voordelig tarief** in, van 6 t/m 16 A. Bestaande installaties
+zonder deze instelling krijgen bij de update ook 6 A. Bij een prijs die meer dan
+25% onder het gemiddelde ligt, vraagt AdaptiveCharge maximaal 16 A. Die grens
+ligt 25% van de absolute waarde onder het gemiddelde, ook bij een negatief gemiddelde. De paal
 moet de laadstroom via de Enphase-integratie kunnen regelen. De geldige instelling
 en grenzen van de paal begrenzen de gekozen stroom. De autolimiet en het ingestelde
 bereikdoel blijven gelijk. Een actieve vertrekopdracht heeft voorrang. Deze optie

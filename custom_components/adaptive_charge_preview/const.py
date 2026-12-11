@@ -1,7 +1,7 @@
 """Shared contracts. Charger control is explicitly opt-in and defaults off."""
 
 DOMAIN = "adaptive_charge_preview"
-VERSION = "5.3.0b2"
+VERSION = "5.3.0b3"
 SELF_CONSUMPTION = "self_consumption"
 AI_OPTIMISATION = "ai_optimisation"
 CONTROL_ENABLED = False
@@ -21,6 +21,9 @@ MAX_HORIZON_SECONDS = 48 * 3600
 PRICE_QUARTER_SECONDS = 15 * 60
 DEFAULT_ROLLING_PRICE_HOURS = 7 * 24
 MAX_ROLLING_PRICE_HOURS = 168
+MIN_ROLLING_CHARGE_AMPS = 6
+DEFAULT_ROLLING_REDUCED_AMPS = 6
+MAX_ROLLING_CHARGE_AMPS = 16
 EPSILON_KWH = 0.000001
 EPSILON_PP = 0.000001
 MAX_REOPEN_PUBLICATION_LAG = 120  # Only arming a new range dwell; saved budgets do not expire.

@@ -11,8 +11,9 @@ from datetime import datetime, timedelta, time
 from math import fsum, isfinite
 from zoneinfo import ZoneInfo
 
-from ..const import EPSILON_KWH, MAX_HORIZON_SECONDS, PRICE_QUARTER_SECONDS
-from .models import Plan, Tariff, Window
+from ..const import (DEFAULT_ROLLING_REDUCED_AMPS, EPSILON_KWH, MAX_HORIZON_SECONDS,
+                     MAX_ROLLING_CHARGE_AMPS, MIN_ROLLING_CHARGE_AMPS, PRICE_QUARTER_SECONDS)
+from .models import Plan, Tariff, Window, finite
 from .planner import _short_gaps, _slots, deadline_fallback
 
 
@@ -82,7 +83,16 @@ def quarter_imports(rows: list[Tariff]) -> dict[int, float]:
     }
 
 
-def rolling_import_policy(live: dict[int, float], history: dict[int, float], now: float, hours: int) -> dict:
+def rolling_reduced_amps(value: object) -> int | None:
+    """The reduced tier accepts only whole amps within the Enphase range."""
+    amps = finite(value)
+    if amps is not None and MIN_ROLLING_CHARGE_AMPS <= amps <= MAX_ROLLING_CHARGE_AMPS and amps.is_integer():
+        return int(amps)
+    return None
+
+
+def rolling_import_policy(live: dict[int, float], history: dict[int, float], now: float, hours: int,
+                          *, reduced_amps: int = DEFAULT_ROLLING_REDUCED_AMPS) -> dict:
     """Compare one published quarter to the complete preceding price window."""
     quarter = int(now // PRICE_QUARTER_SECONDS) * PRICE_QUARTER_SECONDS
     previous = range(quarter - hours * 3600, quarter, PRICE_QUARTER_SECONDS)
@@ -91,7 +101,7 @@ def rolling_import_policy(live: dict[int, float], history: dict[int, float], now
     current = live.get(quarter)
     cheap = current is not None and average is not None and current < average - 1e-9
     full_threshold = average - 0.25 * abs(average) if average is not None else None
-    amps = 16 if cheap and current < full_threshold - 1e-9 else 8 if cheap else 0
+    amps = MAX_ROLLING_CHARGE_AMPS if cheap and current < full_threshold - 1e-9 else reduced_amps if cheap else 0
     if current is None:
         reason = "current_quarter_price_missing"
     elif average is None:
@@ -105,6 +115,7 @@ def rolling_import_policy(live: dict[int, float], history: dict[int, float], now
         "current_eur_kwh": current,
         "mean_eur_kwh": average,
         "full_power_below_eur_kwh": full_threshold,
+        "reduced_amps": reduced_amps,
         "requested_amps": amps,
         "known_quarters": len(prices),
         "required_quarters": len(previous),

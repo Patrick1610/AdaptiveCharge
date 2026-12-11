@@ -15,10 +15,12 @@
             "name": "Elektriciteitsprijs",
             "data": {
               "price_entity": "Tariefbron",
-              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
+              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)",
+              "rolling_reduced_amps": "Laadstroom bij voordelig tarief"
             },
             "data_description": {
-              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden."
+              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden.",
+              "rolling_reduced_amps": "Standaard 6 A per fase. Geldt bij een prijs onder het gemiddelde die maximaal 25% voordeliger is."
             }
           },
           "charger_connections": {
@@ -103,10 +105,12 @@
             "name": "Elektriciteitsprijs",
             "data": {
               "price_entity": "Tariefbron",
-              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
+              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)",
+              "rolling_reduced_amps": "Laadstroom bij voordelig tarief"
             },
             "data_description": {
-              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden."
+              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden.",
+              "rolling_reduced_amps": "Standaard 6 A per fase. Geldt bij een prijs onder het gemiddelde die maximaal 25% voordeliger is."
             }
           },
           "charger_connections": {
@@ -193,6 +197,7 @@
     },
     "error": {
       "rolling_price_source_required": "Kies een bron met kwartierprijzen en voer hele uren in.",
+      "rolling_reduced_amps_invalid": "Kies een hele laadstroom tussen 6 en 16 A.",
       "preview_source": "Kies een bestaande bronentiteit; AdaptiveCharge-uitvoer kan geen eigen invoer zijn."
     }
   },

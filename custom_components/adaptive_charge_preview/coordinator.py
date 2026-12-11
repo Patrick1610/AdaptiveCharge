@@ -18,10 +18,10 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
+from .const import AI_OPTIMISATION, DEFAULT_ROLLING_REDUCED_AMPS, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
 from .core.models import Tariff, VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
 from .core.planner import plan
-from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
+from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy, rolling_reduced_amps
 from .core.session import Session
 from .control import ChargerControl
 from .price_history import recorded_import_quarters
@@ -78,7 +78,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._price_history.update(quotes)
         self._price_history = {start: price for start, price in self._price_history.items()
                                if now - (MAX_ROLLING_PRICE_HOURS + 1) * 3600 <= start <= now + MAX_HORIZON_SECONDS}
-        return rolling_import_policy(quotes, self._price_history, now, hours)
+        reduced_amps = rolling_reduced_amps(self.entry.data.get("rolling_reduced_amps")) or DEFAULT_ROLLING_REDUCED_AMPS
+        return rolling_import_policy(quotes, self._price_history, now, hours, reduced_amps=reduced_amps)
 
     async def _async_backfill_price_history(self, hours: int) -> None:
         """Recover missing quarters without blocking setup or charger commands."""
