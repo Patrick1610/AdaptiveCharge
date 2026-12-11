@@ -601,7 +601,7 @@ async def test_ai_unplug_rechecks_ownership_and_cable_before_smart_write(tmp_pat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ai", [False, True])
-async def test_vehicle_departure_waits_for_charger_unplug_before_mode_restore(tmp_path, ai):
+async def test_vehicle_departure_stops_owned_charging_without_authorizing_another_car(tmp_path, ai):
     hass, c, vehicle, calls = await controlled(tmp_path, ai=ai, cable_identity=True)
     tracker = "device_tracker.test_car"
     unsub = async_track_state_change_event(hass, [tracker], c._source_changed)
@@ -623,24 +623,40 @@ async def test_vehicle_departure_waits_for_charger_unplug_before_mode_restore(tm
         await tick(c)
         assert not c.sessions[vehicle].terminal
         hass.states.async_set(tracker, "home")
-        hass.states.async_set(tracker, "Work")
+        hass.states.async_set(tracker, "Garage")
         await hass.async_block_till_done()
-        await tick(c, 2)
+        await tick(c)
+        assert not c.sessions[vehicle].terminal and calls == expected
+
+        hass.states.async_set(tracker, "home")
+        hass.states.async_set(tracker, "not_home")
+        await hass.async_block_till_done()
+        await tick(c, 3)
         assert c.sessions[vehicle].reason == "vehicle_departed"
-        if ai:
-            assert c.control.idle_blocked
-        else:
-            assert c.control.status == "waiting_charger_unplug_after_vehicle_departure"
         assert hass.states.is_state("binary_sensor.evse_plug", "on")
-        assert calls == expected
+        if ai:
+            assert c.control.ai_stop_latched
+            assert not c.control.grant.get("ai_detached")
+            assert calls == [*expected, ("switch", "off")]
+
+            other = ConfigSubentry(
+                data=MappingProxyType({**subentry.data, "home_entity": None, "cable_entity": "binary_sensor.other_car"}),
+                subentry_type="vehicle", title="Other car", unique_id="other",
+            )
+            object.__setattr__(c.entry, "subentries", MappingProxyType({vehicle: subentry, other.subentry_id: other}))
+            hass.states.async_set("binary_sensor.other_car", "on")
+            with pytest.raises(ValueError, match="confirm_vehicle_change_at_charger"):
+                await c.async_preview_action("start", other.subentry_id, {"departure": "now"})
+            assert calls == [*expected, ("switch", "off")]
+        else:
+            assert calls == [*expected, ("switch", "off"), ("mode", "Green")]
 
         hass.states.async_set("binary_sensor.evse_plug", "off")
         hass.states.async_set("switch.ev_charger", "off")
         hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
         await hass.async_block_till_done()
         await tick(c, 3)
-        restore_calls = [("mode", "Smart")] if ai else [("switch", "off"), ("mode", "Green")]
-        assert calls == [*expected, *restore_calls]
+        assert calls == [*expected, ("switch", "off"), ("mode", "Smart" if ai else "Green")]
     finally:
         unsub()
         await close(hass, c)

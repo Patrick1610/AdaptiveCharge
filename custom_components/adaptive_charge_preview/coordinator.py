@@ -23,7 +23,7 @@ from .core.planner import plan
 from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
 from .core.session import Session
 from .control import ChargerControl
-from .sources import capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, price_rows, state, uses_plug_identity, validate_source_bindings, vehicle_at_home, vehicle_snapshot, planning_capacity
+from .sources import boolean, capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, price_rows, state, uses_plug_identity, validate_source_bindings, vehicle_snapshot, planning_capacity
 from .tariffs import export_is_known
 
 _LOGGER = logging.getLogger(__name__)
@@ -149,7 +149,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             for vehicle_id, profile in self.profiles.items():
                 if source == profile.get("cable_entity") and old.state == "on" and new.state == "off" and uses_plug_identity(self.entry.data):
                     reason = "vehicle_disconnected"
-                elif source == profile.get("home_entity") and vehicle_at_home(old) is True and vehicle_at_home(new) is False:
+                elif source == profile.get("home_entity") and boolean(old) is True and boolean(new) is False:
                     reason = "vehicle_departed"
                 else:
                     continue
@@ -365,9 +365,11 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._connection_gaps.clear()
         ended = False
         for edge, vehicle_id, reason in self._attachment_ends:
-            if edge > now + MAX_CLOCK_SKEW or reason == "vehicle_departed" and edge < now - MAX_EVSE_AGE:
+            if edge > now + MAX_CLOCK_SKEW:
                 continue
-            edge = min(edge, now)
+            if reason == "vehicle_departed" and edge < now - MAX_EVSE_AGE:
+                _LOGGER.debug("Ignoring stale departure report for %s", vehicle_id)
+                continue
             for request in self.sessions.values():
                 if (vehicle_id is None or request.vehicle_id == vehicle_id) and not request.terminal and edge >= request.started_at:
                     request.stop(reason)
@@ -375,8 +377,10 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if request.source_token:
                         self.suppressed_token = request.source_token
             owner = self.control.grant and self.sessions.get(self.control.grant["vehicle_id"])
-            if vehicle_id is None or owner and owner.vehicle_id == vehicle_id and edge >= owner.started_at:
-                self.control.attachment_ended(edge, charger_unplugged=vehicle_id is None, departed=reason == "vehicle_departed")
+            if reason != "vehicle_departed" and (
+                vehicle_id is None or owner and owner.vehicle_id == vehicle_id and edge >= owner.started_at
+            ):
+                self.control.attachment_ended(edge, charger_unplugged=vehicle_id is None)
                 ended = True
         self._attachment_ends.clear()
         if ended:
