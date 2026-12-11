@@ -1439,19 +1439,11 @@ class ChargerControl:
         target = floor(min(requested, high, ceiling if ceiling is not None else current))
         return target if target >= low else None
 
-    def _price_amps_exceeded(self, target: int, source: State, power: dict[str, Any],
-                             reported_at: float | None, sent: float, elapsed: float) -> bool:
-        if not power["positive"]:
-            return False
-        configured_kw = finite(self.config.get("power_kw", 11))
-        one_phase_kw = finite(source.attributes["max"]) * .230
-        # If the configured capacity is consistent with 1 phase, don't give
-        # it the 3-phase tolerance. Otherwise rely on amperage for tighter feedback.
-        phases = 1 if configured_kw is not None and .8 <= configured_kw / one_phase_kw <= 1.15 else 3
-        measured_overshoot = power["independent"] and power["kw"] > target * phases * .253 + .25
-        amps = finite(source.state)
-        confirmed_amps = reported_at is not None and reported_at >= sent or elapsed >= FEEDBACK_TIMEOUT
-        return measured_overshoot or (confirmed_amps and amps > target)
+    @staticmethod
+    def _price_amps_exceeded(target: int, power: dict[str, Any]) -> bool:
+        # A planning kW setting cannot prove the number of phases. Only
+        # power above the maximum even on three phases proves an overshoot.
+        return power["independent"] and power["positive"] and power["kw"] > target * 3 * .253 + .25
 
     async def _price_charge_write(self, phase: str, now: float) -> None:
         """Persist the attempt and recheck hardware and tariff before dispatch."""
@@ -1547,7 +1539,8 @@ class ChargerControl:
                     and self._mode_confirmed(charge["baseline"]))
 
     async def _retire_price_charge(self, reason: str, *, notify: bool = False) -> None:
-        await self._forget_price_amps(self.price_charge, reason)
+        if self.price_charge:
+            await self._forget_price_amps(self.price_charge, reason)
         self.price_charge = None
         self.price_charge_audit = reason
         self.status = reason
@@ -1598,6 +1591,8 @@ class ChargerControl:
         if target != charge["original_amps"]:
             charge["restore_amps"] = charge["original_amps"]
         if self._mode_confirmed("Manual"):
+            # An idle Manual outlet may expose the previous session level until
+            # it starts. In Manual, Enphase's explicit level cannot fall back.
             await self._price_charge_write("charging", now)
         elif finite(source.state) != target:
             await self._price_charge_write("setting_amps", now)
@@ -1765,7 +1760,7 @@ class ChargerControl:
                     or charge.get("amps_entity") != source.entity_id):
                 await self._price_charge_write("stopping", now)
                 self.status = "price_charge_stop_requested"
-            elif self._price_amps_exceeded(target, source, power, reported_at, charge["sent"], elapsed):
+            elif self._price_amps_exceeded(target, power):
                 # Hardware may energize on Manual before the capped start call.
                 self.block_idle_for_connection(price_stop=True)
                 self.price_charge_audit = "price_charge_amps_exceeded"
@@ -1792,6 +1787,13 @@ class ChargerControl:
                 self.status = "price_charge_waiting_for_manual"
             else:
                 self.status = "price_charging" if power["positive"] else "price_charge_waiting_for_vehicle"
+                # The number can still display the previous setpoint. Expose
+                # that uncertainty separately from proof of physical overdraw.
+                mismatch = "price_charge_amps_readback_unconfirmed"
+                if power["positive"] and finite(source.state) > target:
+                    self.price_charge_audit = mismatch
+                elif self.price_charge_audit == mismatch:
+                    self.price_charge_audit = None
         except DispatchRefused as exc:
             self.status = str(exc)
             if self.status == "price_charge_service_contract_unavailable":

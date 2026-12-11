@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from homeassistant.core import Context, State
+from homeassistant.core import Context, Event, State
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.recorder import DATA_INSTANCE
 from voluptuous import Invalid
@@ -127,15 +127,13 @@ async def test_half_power_is_set_before_manual_and_an_expensive_quarter_holds_th
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("power_kw,measured", [(11, 11000), (3.68, 3680)])
-async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tmp_path, power_kw, measured):
+async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tmp_path):
     hass, c, _, calls = await idle_charger(tmp_path, ai=True)
     try:
-        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "power_kw": power_kw}))
         async def uncommanded_power(call):
             hass.states.async_set("switch.ev_charger", "on")
             hass.states.async_set("binary_sensor.ev_charging", "on")
-            hass.states.async_set("sensor.hw_power", measured, {"unit_of_measurement": "W"})
+            hass.states.async_set("sensor.hw_power", 11000, {"unit_of_measurement": "W"})
             hass.states.async_set("select.ev_mode", "Manual", {"options": ["Smart", "Manual"]})
             hass.states.async_set("sensor.ev_feedback", "Manual", {
                 "requested_mode": None, "preferred_mode": "MANUAL_CHARGING", "effective_mode": "MANUAL_CHARGING",
@@ -148,6 +146,57 @@ async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tm
         assert calls == [("limit", 8), ("switch", "off"), ("limit", 16)]
         assert c.control.idle_blocked and c.control.price_charge["phase"] == "parked"
         assert c.control.price_charge_audit == "price_charge_amps_exceeded"
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_capped_start_is_not_cancelled_when_a_new_report_still_shows_old_amps(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        # A reduced planning power does not establish a single-phase supply.
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "power_kw": 3.68}))
+        prices(hass, .20)
+        await tick(c, 4)
+        prices(hass, .40)
+        await tick(c, 4)
+
+        async def capped_start_with_stale_amps(call):
+            calls.append(("capped_start", call.data["charging_level"]))
+            hass.states.async_set("switch.ev_charger", "on", context=call.context)
+            hass.states.async_set("binary_sensor.ev_charging", "on")
+            hass.states.async_set("sensor.hw_power", 5530, {"unit_of_measurement": "W"})
+            hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+
+        hass.services.async_register("enphase_ev", "start_charging", capped_start_with_stale_amps)
+        prices(hass, .25)
+        await tick(c, 6)
+        assert calls[-1] == ("capped_start", 8)
+        assert c.control.status == "price_charging"
+        assert c.control.price_charge_audit == "price_charge_amps_readback_unconfirmed"
+        assert not c.control.idle_blocked
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_queued_user_takeover_survives_an_already_retired_price_charge(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .20)
+        await tick(c, 4)
+        prices(hass, .40)
+        await tick(c, 4)
+        assert c.control.price_charge["phase"] == "parked"
+        async with c._lock:
+            c.control._service_seen(Event("call_service", {"domain": "switch", "service": "turn_on",
+                "service_data": {"entity_id": "switch.ev_charger"}}, context=Context(user_id="operator")))
+            assert c.control._events[-1]["takeover"]
+            await c.control._retire_price_charge("price_charge_stopped")
+        await hass.async_block_till_done()
+        assert c.control.price_charge_audit == "price_charge_user_took_over"
+        assert not c.control._events and c.control.idle_blocked
+        assert calls[-1] == ("switch", "off")
     finally:
         await close(hass, c)
 
