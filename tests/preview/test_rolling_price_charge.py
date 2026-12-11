@@ -9,6 +9,7 @@ import pytest
 from homeassistant.core import Context, State
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.recorder import DATA_INSTANCE
+from voluptuous import Invalid
 
 from custom_components.adaptive_charge_preview.control import FEEDBACK_TIMEOUT
 from custom_components.adaptive_charge_preview.coordinator import PreviewCoordinator
@@ -126,13 +127,15 @@ async def test_half_power_is_set_before_manual_and_an_expensive_quarter_holds_th
 
 
 @pytest.mark.asyncio
-async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tmp_path):
+@pytest.mark.parametrize("power_kw,measured", [(11, 11000), (3.68, 3680)])
+async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tmp_path, power_kw, measured):
     hass, c, _, calls = await idle_charger(tmp_path, ai=True)
     try:
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "power_kw": power_kw}))
         async def uncommanded_power(call):
             hass.states.async_set("switch.ev_charger", "on")
             hass.states.async_set("binary_sensor.ev_charging", "on")
-            hass.states.async_set("sensor.hw_power", 11000, {"unit_of_measurement": "W"})
+            hass.states.async_set("sensor.hw_power", measured, {"unit_of_measurement": "W"})
             hass.states.async_set("select.ev_mode", "Manual", {"options": ["Smart", "Manual"]})
             hass.states.async_set("sensor.ev_feedback", "Manual", {
                 "requested_mode": None, "preferred_mode": "MANUAL_CHARGING", "effective_mode": "MANUAL_CHARGING",
@@ -156,11 +159,89 @@ async def test_no_start_without_same_charger_amps_or_when_enphase_still_reports_
         prices(hass, .25)
         hass.states.async_set(CHARGING_AMPS, "unavailable", AMP_ATTRIBUTES)
         await tick(c, 3)
-        assert c.control.status == "price_charge_amps_unavailable"
+        assert c.control.price_charge_audit == "price_charge_amps_unavailable"
         hass.states.async_set(CHARGING_AMPS, 16, AMP_ATTRIBUTES)
         hass.states.async_set("binary_sensor.ev_charging", "on")
+        before = c.store.async_save.call_count
         await tick(c, 3)
         assert not calls
+        assert c.store.async_save.call_count == before
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_fallback_power_alone_does_not_prove_overcurrent(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data,
+                            "fallback_power_entity": "sensor.fallback_power"}))
+        prices(hass, .25)
+        await tick(c, 4)
+        hass.states.async_set("sensor.hw_power", "unavailable")
+        hass.states.async_set("sensor.fallback_power", 11, {"unit_of_measurement": "kW"})
+        await tick(c, 4)
+        assert calls[-1] == ("capped_start", 8)
+        assert not c.control.idle_blocked
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_unsupported_capped_start_is_reported_once_and_stops(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        async def unsupported(call):
+            calls.append(("rejected_start", call.data["charging_level"]))
+            raise Invalid("charging_level unsupported")
+
+        hass.services.async_register("enphase_ev", "start_charging", unsupported)
+        prices(hass, .20)
+        await tick(c, 10)
+        assert calls == [("mode", "Manual"), ("rejected_start", 16), ("switch", "off")]
+        assert c.control.price_charge_audit == "price_charge_service_contract_unavailable"
+        assert c.control.idle_blocked
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_amps_restore_is_not_repeated_and_cannot_prevent_unplug_handoff(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        async def unconfirmed(call):
+            calls.append(("restore", call.data["value"]))
+
+        prices(hass, .25)
+        await tick(c, 4)
+        hass.services.async_register("number", "set_value", unconfirmed)
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        await tick(c, 6)
+        assert calls[-1] == ("restore", 16)
+        c.control.price_charge["restore_since"] -= FEEDBACK_TIMEOUT + 1
+        await tick(c, 6)
+        assert calls.count(("restore", 16)) == 1
+        assert calls[-1] == ("mode", "Smart")
+        assert c.control.price_charge is None
+        assert c.control.price_amps_audit == {"reason": "price_charge_amps_restore_timeout",
+            "entity_id": CHARGING_AMPS, "written_amps": 8, "previous_amps": 16}
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_user_current_change_yields_mode_without_overwriting_their_setting(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .25)
+        await tick(c, 4)
+        await hass.services.async_call("number", "set_value", {"entity_id": CHARGING_AMPS, "value": 10},
+                                       blocking=True, context=Context(user_id="operator"))
+        await hass.async_block_till_done()
+        await tick(c, 6)
+        assert calls[-3:] == [("limit", 10), ("switch", "off"), ("mode", "Smart")]
+        assert float(hass.states.get(CHARGING_AMPS).state) == 10
+        assert c.control.price_charge is None
     finally:
         await close(hass, c)
 

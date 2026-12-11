@@ -319,6 +319,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                           owned_manual=self.control.owned_manual,limit_cleanup_pending=self.control.has_limits,
                           ai_stop_latched=self.control.ai_stop_latched,
                           rolling_price_charge_audit=self.control.price_charge_audit,
+                          rolling_price_amps_audit=deepcopy(self.control.price_amps_audit),
                           rolling_price_charge_phase=self.control.price_charge["phase"] if self.control.price_charge else None)
             for row in result["vehicles"].values():
                 row["control_enabled"] = self.control.enabled
