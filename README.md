@@ -50,7 +50,7 @@ dezelfde aansluiting uit. De maximale Manual-laadtijd geldt per opdracht.
 
 Voeg `Patrick1610/AdaptiveCharge` zo nodig toe als custom repository van het type
 **Integration**. Zet bij die repository **Show beta versions** aan, open opnieuw
-downloaden en kies expliciet `v5.3.0b1`. Met beta's ingeschakeld biedt HA Marketplace ook
+downloaden en kies expliciet `v5.3.0b2`. Met beta's ingeschakeld biedt HA Marketplace ook
 latere beta's aan; gebruik geen onbedoelde automatische upgrade.
 Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie

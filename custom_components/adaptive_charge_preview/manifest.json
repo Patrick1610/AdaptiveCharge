@@ -1,6 +1,7 @@
 {
   "domain": "adaptive_charge_preview",
   "name": "AdaptiveCharge",
+  "after_dependencies": ["recorder"],
   "codeowners": [
     "@Patrick1610"
   ],
@@ -10,5 +11,5 @@
   "iot_class": "calculated",
   "issue_tracker": "https://github.com/Patrick1610/AdaptiveCharge/issues",
   "requirements": [],
-  "version": "5.3.0b1"
+  "version": "5.3.0b2"
 }

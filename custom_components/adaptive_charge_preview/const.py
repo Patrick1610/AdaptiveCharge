@@ -1,7 +1,7 @@
 """Shared contracts. Charger control is explicitly opt-in and defaults off."""
 
 DOMAIN = "adaptive_charge_preview"
-VERSION = "5.3.0b1"
+VERSION = "5.3.0b2"
 SELF_CONSUMPTION = "self_consumption"
 AI_OPTIMISATION = "ai_optimisation"
 CONTROL_ENABLED = False

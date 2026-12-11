@@ -224,28 +224,48 @@ def local_time(value: Any, timezone: str) -> float | None:
         return None
 
 
-def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float) -> tuple[list[Tariff], list[str]]:
-    """Adapt explicit interval prices, including Enever's all-in price column.
+def price_publication(source: State, attributes: tuple[str, ...]) -> list[dict[str, Any]] | None:
+    """Read the configured price lists from a live or recorded state."""
+    if source.state in {"unknown", "unavailable"}:
+        return None
+    raw = []
+    for attribute in attributes:
+        part = source.attributes.get(attribute, [])
+        if part is None:
+            continue  # No publication yet; other intervals still need valid coverage.
+        if not isinstance(part, (list, tuple)):
+            return None
+        raw.extend(part)
+    return raw
 
-    Missing end times use an explicitly configured interval; a price gap is not
-    filled to the next sample. Export is a separate configured net price column.
-    """
+
+def published_price_interval(row: Any, config: dict[str, Any], timezone: str) -> tuple[float, float, float] | None:
+    """Read one explicitly timestamped interval without filling a price gap."""
+    if not isinstance(row, dict):
+        return None
+    start = local_time(row.get(config.get("price_time_key", "time")), timezone)
+    buy = finite(row.get(config.get("import_price_key", "price")))
+    if start is None or buy is None:
+        return None
+    end = local_time(row["end"], timezone) if "end" in row else start + float(config.get("price_interval_min", 15)) * 60
+    if end is None or end <= start:
+        return None
+    return start, end, buy
+
+
+def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float) -> tuple[list[Tariff], list[str]]:
+    """Adapt published prices, export compensation and the live solar forecast."""
     source = state(hass, config.get("price_entity"))
     if source is None:
         return [], ["prices_missing"]
     if source.state in {"unknown", "unavailable"}:
         return [], ["prices_unavailable"]
-    raw = []
-    for attribute in config.get("price_attribute", "data").split(","):
-        part = source.attributes.get(attribute.strip(), [])
-        if part is None:
-            continue  # No publication yet; other intervals still need valid coverage.
-        if not isinstance(part, (list, tuple)):
-            return [], ["invalid_price_rows"]
-        raw.extend(part)
+    names = tuple(name.strip() for name in config.get("price_attribute", "data").split(","))
+    raw = price_publication(source, names)
+    if raw is None:
+        return [], ["invalid_price_rows"]
     warnings: list[str] = []
     rows = []
-    duration = float(config.get("price_interval_min", 15)) * 60
     export_key = config.get("export_price_key", "")
     if not export_key:
         warnings.append("export_price_unknown_cost_estimate_incomplete")
@@ -277,14 +297,11 @@ def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float) -> tuple
     house = max(0.0, house) if house is not None else float(config.get("house_kw", 0.5))
     seen: dict[tuple[float, float], tuple[float, float]] = {}
     for row in raw:
-        if not isinstance(row, dict):
+        interval = published_price_interval(row, config, hass.config.time_zone)
+        if interval is None:
             return [], ["invalid_price_rows"]
-        a = local_time(row.get(config.get("price_time_key", "time")), hass.config.time_zone)
-        b = local_time(row.get("end"), hass.config.time_zone) if "end" in row else a + duration if a is not None else None
-        buy = finite(row.get(config.get("import_price_key", "price")))
+        a, b, buy = interval
         sell = finite(row.get(export_key)) if export_key else 0.0
-        if a is None or b is None or buy is None or b <= a:
-            return [], ["invalid_price_rows"]
         if sell is None:
             sell = 0.0  # Placeholder only; the explicit warning disables export decisions.
             warnings.append("export_price_unknown_cost_estimate_incomplete")

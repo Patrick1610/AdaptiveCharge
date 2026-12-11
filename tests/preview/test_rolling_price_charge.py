@@ -1,17 +1,19 @@
 """Published price quarters and cable-only Enphase control."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from homeassistant.core import Context
+from homeassistant.core import Context, State
+from homeassistant.helpers.recorder import DATA_INSTANCE
 
 from custom_components.adaptive_charge_preview.control import FEEDBACK_TIMEOUT
 from custom_components.adaptive_charge_preview.coordinator import PreviewCoordinator
 from custom_components.adaptive_charge_preview.core.economics import quarter_imports, rolling_import_policy
 from custom_components.adaptive_charge_preview.core.models import Tariff
+from custom_components.adaptive_charge_preview.price_history import recorded_import_quarters
 
 from .test_control import close, controlled, tick
 
@@ -48,6 +50,82 @@ async def idle_charger(tmp_path, *, ai: bool):
         **coordinator.entry.data, "price_entity": "sensor.price", "rolling_price_hours": 1,
     }))
     return hass, coordinator, vehicle, calls
+
+
+@pytest.mark.asyncio
+async def test_recorder_recovers_gaps_and_keeps_newest_valid_publication(tmp_path):
+    hass, c, _, _ = await idle_charger(tmp_path, ai=True)
+    try:
+        quarter = 1_800_000_000
+        end = datetime.fromtimestamp(quarter + 10, timezone.utc)
+        config = {**c.entry.data, "price_attribute": "today,tomorrow"}
+        sample = lambda name, value: {"time": name, "price": value}
+        snapshots = [
+            State("sensor.price", "0.24", {"today": [sample(quarter - 1800, .24), sample(quarter - 900, .25)]}),
+            State("sensor.price", "0.24", {"today": [sample(quarter - 1800, .40), sample(quarter - 1800, .41)]}),
+            State("sensor.price", "0.23", {"tomorrow": [sample(quarter - 900, -.05), sample(quarter, .23)]}),
+            State("sensor.price", "unavailable", {"today": [sample(quarter - 1800, .55)]}),
+        ]
+        with patch("homeassistant.components.recorder.history.get_significant_states",
+                   return_value={"sensor.price": snapshots}) as query:
+            recovered = recorded_import_quarters(
+                hass, config, "Europe/Amsterdam", end - timedelta(hours=1), end,
+                {quarter - 2700, quarter - 1800, quarter - 900},
+            )
+        assert recovered == {quarter - 1800: .24, quarter - 900: -.05}
+        assert query.call_args.kwargs["significant_changes_only"] is False
+        assert query.call_args.args[3] == ["sensor.price"]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_recorder_backfill_uses_configured_window_and_preserves_live_prices(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    reloaded = None
+    try:
+        quarter = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        hass.states.async_set("sensor.price", .40, {
+            "data": [{"time": quarter - 900, "price": .35}, {"time": quarter, "price": .40}],
+        })
+        assert (await tick(c))["rolling_price_policy"]["known_quarters"] == 1
+        saved = c._store_data()
+        await c.async_shutdown()
+
+        ready = hass.loop.create_future()
+        ready.set_result(True)
+        recorder = Mock(async_db_ready=ready)
+        hass.data[DATA_INSTANCE] = recorder
+        received = hass.loop.create_future()
+        recorder.async_add_executor_job.return_value = received
+        reloaded = PreviewCoordinator(hass, c.entry)
+        reloaded.store.async_load = AsyncMock(return_value=saved)
+        reloaded.store.async_save = AsyncMock()
+        reloaded.store.async_delay_save = Mock()
+        reloaded.async_request_refresh = AsyncMock()
+        await reloaded.async_initialize()
+        assert recorder.async_add_executor_job.call_args.args[-1] == {
+            quarter - 3600, quarter - 2700, quarter - 1800,
+        }
+        # A newer live publication lands while the Recorder executor is reading.
+        hass.states.async_set("sensor.price", .40, {"data": [
+            {"time": quarter - 1800, "price": .34},
+            {"time": quarter - 900, "price": .35},
+            {"time": quarter, "price": .40},
+        ]})
+        await tick(reloaded)
+        received.set_result({quarter - 3600: .31, quarter - 2700: .32, quarter - 1800: .29})
+        await reloaded._price_history_task
+        policy = (await tick(reloaded))["rolling_price_policy"]
+        assert policy["mean_eur_kwh"] == pytest.approx((.31 + .32 + .34 + .35) / 4)
+        assert policy["required_quarters"] == policy["known_quarters"] == 4
+        assert policy["reason"] == "at_or_above_rolling_mean"
+        assert not calls
+    finally:
+        if reloaded:
+            await reloaded.async_shutdown()
+        hass.data.pop(DATA_INSTANCE, None)
+        await close(hass, c)
 
 
 @pytest.mark.asyncio

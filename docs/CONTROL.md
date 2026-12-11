@@ -237,8 +237,11 @@ Ga bij de laadpaal naar **Elektriciteitsprijs** en stel **Goedkoop laden zonder 
 (uren prijsvenster)** in. De voorgestelde instelling is **168 uur**, het gemiddelde
 van de voorgaande 672 kwartieren. Het lopende kwartier telt pas mee nadat het is
 afgelopen. **0** schakelt de optie uit. AdaptiveCharge bewaart prijsgegevens van de
-ingestelde tariefbron over middernacht en herstarts heen. De eerste vergelijking is
-mogelijk zodra het hele prijsvenster bekend is. De bron moet kwartierprijzen
+ingestelde tariefbron over middernacht en herstarts heen. Na het laden van de
+integratie vult AdaptiveCharge ontbrekende kwartieren aan uit de vastgelegde
+prijsreeksen van diezelfde bron in Home Assistant Recorder. De laadpaalsensor toont
+hoeveel kwartieren er bekend en nodig zijn. De eerste vergelijking is mogelijk
+zodra het hele prijsvenster bekend is. De bron moet kwartierprijzen
 publiceren. Een bestaande laadpaal neemt de instelling over zodra je de
 prijsconfiguratie opslaat.
 

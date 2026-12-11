@@ -13,16 +13,18 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.recorder import DATA_INSTANCE
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
+from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
 from .core.models import Tariff, VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
 from .core.planner import plan
 from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
 from .core.session import Session
 from .control import ChargerControl
+from .price_history import recorded_import_quarters
 from .sources import boolean, capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, price_rows, state, uses_plug_identity, validate_source_bindings, vehicle_snapshot, planning_capacity
 from .tariffs import export_is_known
 
@@ -53,6 +55,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.reference_times: dict[str,float] = {}
         self._delivery_low: dict[str,dict[str,Any]] = {}
         self._price_history: dict[int, float] = {}
+        self._price_history_task: asyncio.Task[None] | None = None
 
     def _price_binding(self) -> list[Any]:
         return [self.entry.data.get(key, default) for key, default in (
@@ -60,10 +63,14 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ("price_time_key", "time"), ("import_price_key", "price"), ("price_interval_min", 15),
         )] + [self.hass.config.time_zone]
 
+    def _rolling_price_hours(self) -> int:
+        hours = finite(self.entry.data.get("rolling_price_hours"))
+        return int(hours) if hours is not None and 1 <= hours <= MAX_ROLLING_PRICE_HOURS and hours.is_integer() else 0
+
     def rolling_policy(self, now: float, rows: list[Tariff] | None = None) -> dict[str, Any]:
         """Refresh and evaluate the charger-level rolling import price."""
-        hours = finite(self.entry.data.get("rolling_price_hours"))
-        if hours is None or not 1 <= hours <= MAX_ROLLING_PRICE_HOURS or hours != int(hours):
+        hours = self._rolling_price_hours()
+        if not hours:
             return {"enabled": False, "below_mean": False}
         if rows is None:
             rows, _ = price_rows(self.hass, self.entry.data, now)
@@ -71,7 +78,37 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._price_history.update(quotes)
         self._price_history = {start: price for start, price in self._price_history.items()
                                if now - (MAX_ROLLING_PRICE_HOURS + 1) * 3600 <= start <= now + MAX_HORIZON_SECONDS}
-        return rolling_import_policy(quotes, self._price_history, now, int(hours))
+        return rolling_import_policy(quotes, self._price_history, now, hours)
+
+    async def _async_backfill_price_history(self, hours: int) -> None:
+        """Recover missing quarters without blocking setup or charger commands."""
+        recorder = self.hass.data.get(DATA_INSTANCE)
+        config, binding = dict(self.entry.data), self._price_binding()
+        if recorder is None or not await asyncio.shield(recorder.async_db_ready):
+            return
+        now = dt_util.utcnow()
+        quarter = int(now.timestamp()) // PRICE_QUARTER_SECONDS * PRICE_QUARTER_SECONDS
+        start = quarter - hours * 3600
+        live, _ = price_rows(self.hass, config, now.timestamp())
+        missing = set(range(start, quarter, PRICE_QUARTER_SECONDS)) - self._price_history.keys() - quarter_imports(live).keys()
+        if not missing:
+            return
+        try:
+            prices = await recorder.async_add_executor_job(
+                recorded_import_quarters, self.hass, config, binding[-1], dt_util.utc_from_timestamp(start), now, missing,
+            )
+        except Exception:
+            _LOGGER.warning("Unable to read recorded charging tariffs; collecting live prices", exc_info=True)
+            return
+        if not prices:
+            return
+        async with self._lock:
+            if self._price_binding() != binding:
+                return
+            # Live quotes or this integration's cache may have filled the gap while Recorder was reading.
+            self._price_history = {**prices, **self._price_history}
+            await self._save(immediate=True)
+        await self.async_request_refresh()
 
     @property
     def profiles(self) -> dict[str, dict[str, Any]]:
@@ -125,6 +162,10 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         gateway = state(self.hass,self.entry.data.get("charger_connectivity_entity"))
         self._gateway_online = gateway.state == "on" if gateway else None
         self.control.start_listeners()
+        if DATA_INSTANCE in self.hass.data and self.entry.data.get("price_entity") and (hours := self._rolling_price_hours()):
+            self._price_history_task = self.entry.async_create_background_task(
+                self.hass, self._async_backfill_price_history(hours), "AdaptiveCharge restore recorded prices"
+            )
 
     @callback
     def _source_changed(self, _event: Any) -> None:
@@ -158,6 +199,9 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_shutdown(self) -> None:
         """Persist after explicit unload preparation; HA shutdown keeps authority."""
+        if self._price_history_task:
+            self._price_history_task.cancel()
+            await asyncio.gather(self._price_history_task, return_exceptions=True)
         await super().async_shutdown()
         async with self._lock:
             await self.control.shutdown()

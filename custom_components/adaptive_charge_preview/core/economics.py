@@ -102,6 +102,8 @@ def rolling_import_policy(live: dict[int, float], history: dict[int, float], now
         "quarter_end": quarter + PRICE_QUARTER_SECONDS,
         "current_eur_kwh": current,
         "mean_eur_kwh": average,
+        "known_quarters": len(prices),
+        "required_quarters": len(previous),
         "below_mean": cheap,
         "reason": reason,
     }
