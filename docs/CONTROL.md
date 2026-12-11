@@ -223,6 +223,39 @@ Met een opdracht vergelijkt de planner de bekende alternatieven vóór vertrek.
 Bij onvolledige tarieven geldt voor vroege inkoop het gewogen bekende gemiddelde
 minus een configureerbare centaftrek; noodzakelijke deadline-lading gaat voor.
 
+### Goedkoop laden zonder opdracht
+
+Ga bij de laadpaal naar **Elektriciteitsprijs** en stel **Goedkoop laden zonder opdracht
+(uren prijsvenster)** in. De voorgestelde instelling is **168 uur**, het gemiddelde
+van de voorgaande 672 kwartieren. Het lopende kwartier telt pas mee nadat het is
+afgelopen. **0** schakelt de optie uit. AdaptiveCharge bewaart prijsgegevens van de
+ingestelde tariefbron over middernacht en herstarts heen. De eerste vergelijking is
+mogelijk zodra het hele prijsvenster bekend is. De bron moet kwartierprijzen
+publiceren. Een bestaande laadpaal neemt de instelling over zodra je de
+prijsconfiguratie opslaat.
+
+Met de hoofdschakelaar aan kan een aangesloten auto laden zodra de all-in prijs
+van het lopende kwartier strikt onder het gemiddelde ligt. AdaptiveCharge
+bedient daarvoor de laadpaal. De autolimiet en het ingestelde bereikdoel blijven
+gelijk. Een actieve vertrekopdracht heeft voorrang. Deze optie neemt in rust de
+plaats in van het afzonderlijke Green-prijsfilter.
+
+Bij een duurder kwartier of ontbrekend actueel tarief stopt AdaptiveCharge
+het laden dat het zelf heeft gestart en geeft het de paal terug aan de vorige
+modus. Enphase kan vervolgens zelf laden in Slim of Green. Na **Stop** blijft
+automatisch bijladen uit tot de volgende aansluiting of een eigen Start. Ook
+een tussentijdse overname van de paal beëindigt automatisch bijladen.
+Na Stop blijft het laadpunt uit op dezelfde aansluiting. De vorige modus wordt
+hersteld zodra de kabel los is, zodat Slim tussendoor niet zelfstandig hervat.
+Een latere handmatige laadstart neemt de bediening weer over.
+Als de kabelstatus uitvalt, stopt AdaptiveCharge zijn eigen lading via de vastgelegde
+laadpaal en wacht met het herstellen van de modus op de kabelstatus.
+De bestaande maximale duur voor Handmatig geldt ook bij automatisch bijladen.
+Als Home Assistant uitvalt, blijft de auto zijn eigen limiet bewaken. De software
+kan dan pas bij herstel opnieuw op de kwartierprijs reageren.
+De laadpaalsensor toont de actuele prijs en het gemiddelde onder
+`rolling_price_policy`. De laadstatus wordt apart op werkelijk vermogen gebaseerd.
+
 Bij ingeschakeld laadpaalherstel blokkeert oude voertuigdata het afmaken van een
 bewaard energiebudget niet. Een apart ingestelde EVSE-vermogensbron kan ontbrekend
 HomeWizardvermogen vervangen; diagnose vermeldt dat dit geen onafhankelijk bewijs

@@ -8,10 +8,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, time
-from math import isfinite
+from math import fsum, isfinite
 from zoneinfo import ZoneInfo
 
-from ..const import EPSILON_KWH, MAX_HORIZON_SECONDS
+from ..const import EPSILON_KWH, MAX_HORIZON_SECONDS, PRICE_QUARTER_SECONDS
 from .models import Plan, Tariff, Window
 from .planner import _short_gaps, _slots, deadline_fallback
 
@@ -68,6 +68,43 @@ def idle_green_policy(rows: list[Tariff], now: float, timezone: str, *, enabled:
     return {"enabled": enabled, "pause": pause, "mean_import_eur_kwh": mean,
             "export_eur_kwh": current.sell if priced else None,
             "reason": "export_above_known_day_mean" if pause else "green_economics_disabled" if not enabled else "economic_inputs_missing_green_allowed" if not valid else "green_export_not_above_mean"}
+
+
+def quarter_imports(rows: list[Tariff]) -> dict[int, float]:
+    """Keep only unambiguous, complete published quarters."""
+    ordered = sorted(rows, key=lambda row: row.start)
+    if any(left.end > right.start for left, right in zip(ordered, ordered[1:])):
+        return {}
+    return {
+        int(row.start): row.buy
+        for row in ordered
+        if row.start % PRICE_QUARTER_SECONDS == 0 and row.end - row.start == PRICE_QUARTER_SECONDS
+    }
+
+
+def rolling_import_policy(live: dict[int, float], history: dict[int, float], now: float, hours: int) -> dict:
+    """Compare one published quarter to the complete preceding price window."""
+    quarter = int(now // PRICE_QUARTER_SECONDS) * PRICE_QUARTER_SECONDS
+    previous = range(quarter - hours * 3600, quarter, PRICE_QUARTER_SECONDS)
+    prices = [history[start] for start in previous if start in history]
+    average = fsum(price / len(previous) for price in prices) if len(prices) == len(previous) else None
+    current = live.get(quarter)
+    cheap = current is not None and average is not None and current < average - 1e-9
+    if current is None:
+        reason = "current_quarter_price_missing"
+    elif average is None:
+        reason = "incomplete_rolling_price_history"
+    else:
+        reason = "below_rolling_mean" if cheap else "at_or_above_rolling_mean"
+    return {
+        "enabled": True,
+        "hours": hours,
+        "quarter_end": quarter + PRICE_QUARTER_SECONDS,
+        "current_eur_kwh": current,
+        "mean_eur_kwh": average,
+        "below_mean": cheap,
+        "reason": reason,
+    }
 
 
 @dataclass

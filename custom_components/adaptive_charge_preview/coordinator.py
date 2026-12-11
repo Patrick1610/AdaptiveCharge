@@ -17,13 +17,13 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
-from .core.models import VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
+from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
+from .core.models import Tariff, VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
 from .core.planner import plan
-from .core.economics import economic_plan, idle_green_policy
+from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
 from .core.session import Session
 from .control import ChargerControl
-from .sources import capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, state, uses_plug_identity, validate_source_bindings, vehicle_snapshot, planning_capacity
+from .sources import capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, price_rows, state, uses_plug_identity, validate_source_bindings, vehicle_snapshot, planning_capacity
 from .tariffs import export_is_known
 
 _LOGGER = logging.getLogger(__name__)
@@ -52,6 +52,26 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._uncertain_unplug_at: float | None = None
         self.reference_times: dict[str,float] = {}
         self._delivery_low: dict[str,dict[str,Any]] = {}
+        self._price_history: dict[int, float] = {}
+
+    def _price_binding(self) -> list[Any]:
+        return [self.entry.data.get(key, default) for key, default in (
+            ("price_entity", None), ("price_attribute", "data"),
+            ("price_time_key", "time"), ("import_price_key", "price"), ("price_interval_min", 15),
+        )] + [self.hass.config.time_zone]
+
+    def rolling_policy(self, now: float, rows: list[Tariff] | None = None) -> dict[str, Any]:
+        """Refresh and evaluate the charger-level rolling import price."""
+        hours = finite(self.entry.data.get("rolling_price_hours"))
+        if hours is None or not 1 <= hours <= MAX_ROLLING_PRICE_HOURS or hours != int(hours):
+            return {"enabled": False, "below_mean": False}
+        if rows is None:
+            rows, _ = price_rows(self.hass, self.entry.data, now)
+        quotes = quarter_imports(rows)
+        self._price_history.update(quotes)
+        self._price_history = {start: price for start, price in self._price_history.items()
+                               if now - (MAX_ROLLING_PRICE_HOURS + 1) * 3600 <= start <= now + MAX_HORIZON_SECONDS}
+        return rolling_import_policy(quotes, self._price_history, now, int(hours))
 
     @property
     def profiles(self) -> dict[str, dict[str, Any]]:
@@ -78,6 +98,11 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         generation = stored.get("generation", 0)
         self.generation = generation if type(generation) is int and generation >= 0 else 0
         self.suppressed_token = stored.get("suppressed_token") if isinstance(stored.get("suppressed_token"), str) else None
+        prices = stored.get("price_history")
+        if stored.get("price_history_binding") == self._price_binding() and isinstance(prices, dict):
+            self._price_history = {int(start): float(price) for start, price in prices.items()
+                                   if isinstance(start, str) and start.isascii() and start.isdecimal()
+                                   and len(start) <= 12 and finite(price) is not None}
         self.control.restore(stored.get("control"))
         for vehicle_id, data in stored.get("sessions", {}).items():
             if vehicle_id not in self.profiles:
@@ -225,7 +250,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return data
 
     def _store_data(self) -> dict[str, Any]:
-        return {"values": deepcopy(self.values), "sessions": {k: s.as_dict() for k, s in self.sessions.items()}, "references":deepcopy(self.references), "reference_times":deepcopy(self.reference_times), "generation": self.generation, "suppressed_token": self.suppressed_token, "control": self.control.as_dict()}
+        return {"values": deepcopy(self.values), "sessions": {k: s.as_dict() for k, s in self.sessions.items()}, "references":deepcopy(self.references), "reference_times":deepcopy(self.reference_times), "generation": self.generation, "suppressed_token": self.suppressed_token, "control": self.control.as_dict(), "price_history": {str(start): price for start, price in self._price_history.items()}, "price_history_binding": self._price_binding()}
 
     async def _save(self, *, immediate: bool = False) -> None:
         """Bound routine persistence to 60 seconds; do not re-arm its timer."""
@@ -240,10 +265,12 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.control.drain_events()
             result = await self._observe()
             await self.control.step(result, dt_util.utcnow().timestamp())
-            result.update(control_enabled=self.control.enabled, read_only=not self.control.enabled and not self.control.owned_manual and not self.control.has_limits and not self.control.green_hold and not self.control.pending and not self.control.ai_stop_latched, control_status=self.control.status, control_fault=self.control.fault, control_pending=deepcopy(self.control.pending), limit_audit=deepcopy(self.control.limit_audit),economic_pause=deepcopy(self.control.green_hold),economic_pause_audit=deepcopy(self.control.pause_audit),idle_green_blocked=self.control.idle_blocked,command_generation=self.generation,integration_version=VERSION,
+            result.update(control_enabled=self.control.enabled, read_only=not self.control.enabled and not self.control.owned_manual and not self.control.has_limits and not self.control.green_hold and not self.control.pending and not self.control.ai_stop_latched and not self.control.price_charge, control_status=self.control.status, control_fault=self.control.fault, control_pending=deepcopy(self.control.pending), limit_audit=deepcopy(self.control.limit_audit),economic_pause=deepcopy(self.control.green_hold),economic_pause_audit=deepcopy(self.control.pause_audit),idle_green_blocked=self.control.idle_blocked,command_generation=self.generation,integration_version=VERSION,
                           unmetered_exposure_upper_kwh=(self.control.grant or {}).get("unmetered_exposure_kwh",0),
                           owned_manual=self.control.owned_manual,limit_cleanup_pending=self.control.has_limits,
-                          ai_stop_latched=self.control.ai_stop_latched)
+                          ai_stop_latched=self.control.ai_stop_latched,
+                          rolling_price_charge_audit=self.control.price_charge_audit,
+                          rolling_price_charge_phase=self.control.price_charge["phase"] if self.control.price_charge else None)
             for row in result["vehicles"].values():
                 row["control_enabled"] = self.control.enabled
                 if self.control.ai_stop_latched and self.control.owns(row["vehicle_id"], terminal=True):
@@ -309,7 +336,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async with self._lock:
             if owned_grant is not None and self.control.grant is not owned_grant:
                 return  # A later Start superseded the captured command.
-            self.control.block_idle_for_connection()
+            self.control.block_idle_for_connection(price_stop=True)
             if owned_grant is not None:
                 self.control.latch_ai_stop()
             request = self.sessions.get(vehicle_id)
@@ -377,8 +404,6 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _observe(self) -> dict[str, Any]:
         """Only reads HA sources and saves preview-owned state."""
-        from .sources import price_rows
-
         now = dt_util.utcnow().timestamp()
         profiles = self.profiles
         if self.control.grant:
@@ -406,11 +431,13 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 active = None
         result: dict[str, Any] = {"control_enabled": False, "read_only": True, "updated_at": dt_util.utcnow().isoformat(), "vehicles": {}, "physical": physical_power(self.hass, shared, now), "meter_kwh": meter, "native_session": native, "native_token": native_token}
         result["price_feed_valid"] = price_feed_live(self.hass, shared, now, rows, price_warnings)
+        result["rolling_price_policy"] = self.rolling_policy(now, rows)
         result["meter_observed_at"] = meter_observation.received_at
         result["enphase_profile"] = enphase_profile
         result["observed_enphase_profile"] = self.control.observed_enphase_profile()
         result["economic_policy"] = idle_green_policy(rows,now,self.hass.config.time_zone,
-            enabled=bool(idle_mode == "Green" and shared.get("economic_enabled") and shared.get("idle_green_price_filter")),export_known=export_known)
+            enabled=bool(idle_mode == "Green" and shared.get("economic_enabled") and shared.get("idle_green_price_filter")
+                         and not result["rolling_price_policy"]["enabled"]),export_known=export_known)
         result["economic_policy"]["warnings"] = list(price_warnings)
         for vehicle_id in self.profiles:
             profile = self.profile(vehicle_id)
@@ -579,6 +606,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if action == "stop" and self.control.owns(vehicle_id, terminal=True):
             await self.async_control_stop(vehicle_id)
             return
+        if action == "stop" and self.control.price_charge and vehicle_id in self.profiles:
+            self.control.interrupt_idle_start(stop=True)
         async with self._lock:
             await self.control.drain_events()
             if action not in {"start", "stop", "set_target", "follow_helpers"}:
@@ -642,7 +671,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.sessions[vehicle_id].reference_measured_at = existing.reference_measured_at if existing else self.reference_times.get(vehicle_id)
             elif action == "stop":
                 if not any(not s.terminal for s in self.sessions.values()) or self.control.owns(vehicle_id,terminal=True):
-                    self.control.block_idle_for_connection()
+                    self.control.block_idle_for_connection(price_stop=True)
                 request = self.sessions.get(vehicle_id)
                 native, token = self._native()
                 if native and native.get("v") == self.profiles[vehicle_id]["kind"]:

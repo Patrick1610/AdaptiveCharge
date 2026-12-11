@@ -1,5 +1,6 @@
 """Load the shipped custom integration in an isolated real Home Assistant."""
 
+from decimal import Decimal
 from pathlib import Path
 import json
 from types import MappingProxyType
@@ -12,6 +13,7 @@ from homeassistant.components.config.config_entries import ConfigManagerFlowInde
 from homeassistant.config_entries import ConfigEntries, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import frame, entity_registry, device_registry, area_registry
+from homeassistant.helpers.service import async_get_all_descriptions
 
 from custom_components.adaptive_charge_preview.const import DOMAIN
 from .test_ha import entry
@@ -73,6 +75,44 @@ async def test_full_setup_platforms_and_unload_are_read_only(tmp_path):
         assert e.state is ConfigEntryState.NOT_LOADED
         assert not hass.services.has_service(DOMAIN,"start")
     finally:
+        await hass.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_range_number_uses_whole_kilometres_and_preserves_a_legacy_target(tmp_path):
+    hass = await make_hass(tmp_path)
+    configured = entry()
+    try:
+        await hass.config_entries.async_add(configured)
+        await hass.async_block_till_done()
+        registered = entity_registry.async_entries_for_config_entry(
+            entity_registry.async_get(hass), configured.entry_id
+        )
+        target = next(item for item in registered if item.unique_id.endswith("_target_range_km"))
+        attributes = hass.states.get(target.entity_id).attributes
+        minimum, maximum, step = (Decimal(str(attributes[key])) for key in ("min", "max", "step"))
+        assert (minimum, maximum, step) == (20, 2000, 1)
+        services = (await async_get_all_descriptions(hass))[DOMAIN]
+        for action in ("start", "set_target"):
+            selector = services[action]["fields"]["target_range_km"]["selector"]["number"]
+            assert tuple(Decimal(str(selector[key])) for key in ("min", "max", "step")) == (minimum, maximum, step)
+        coordinator = configured.runtime_data
+        vehicle_id = target.config_subentry_id
+        await coordinator.async_preview_action("set_target", vehicle_id, {"target_range_km": 200.1})
+        await coordinator.async_refresh()
+        assert Decimal(hass.states.get(target.entity_id).state) == 200
+        assert coordinator.target(coordinator.profile(vehicle_id)) == 200.1
+        for value in (minimum, Decimal("200"), Decimal("225"), maximum):
+            assert minimum <= value <= maximum
+            assert (value - minimum) % step == 0  # HTML uses the minimum as its step base.
+            await hass.services.async_call(
+                "number", "set_value", {"entity_id": target.entity_id, "value": float(value)}, blocking=True
+            )
+            assert Decimal(hass.states.get(target.entity_id).state) == value
+            assert coordinator.target(coordinator.profile(vehicle_id)) == float(value)
+        assert not configured.runtime_data.sessions
+    finally:
+        await hass.config_entries.async_unload(configured.entry_id)
         await hass.async_stop()
 
 
@@ -191,6 +231,7 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         assert layout["price_source"]["expanded"] is True
         assert layout["tariff_settings"]["expanded"] is False
         initial_values = form_values(layout.values())
+        assert initial_values["price_source"]["rolling_price_hours"] == 168
         assert initial_values["planning_settings"]["power_kw"] == 11
         assert initial_values["tariff_settings"]["price_attribute"] == "data"
         tariff_fields = {field["name"]: field for field in layout["tariff_settings"]["schema"]}
@@ -220,6 +261,7 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         configured = initial["result"]
         await hass.async_block_till_done()
         old = dict(configured.data)
+        assert old["rolling_price_hours"] == 168
         old["installation_note"] = "Retain settings from other versions"
         hass.config_entries.async_update_entry(configured, data=old)
         await hass.async_block_till_done()
@@ -268,9 +310,15 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         assert configured.data["legacy_master_entity"] == legacy["legacy_master_entity"]
         assert configured.data["price_entity"] == "sensor.enever"
         form = await flow.async_init(DOMAIN, context=context)
+        await flow.async_configure(form["flow_id"], {**basic, "enphase_profile": "ai_optimisation",
+                                                     "price_source": {"price_entity": "sensor.enever", "rolling_price_hours": 24}})
+        await hass.async_block_till_done()
+        assert configured.data["rolling_price_hours"] == 24
+        form = await flow.async_init(DOMAIN, context=context)
         await flow.async_configure(form["flow_id"], {**basic, "enphase_profile": "ai_optimisation", "price_source": {}})
         await hass.async_block_till_done()
         assert "price_entity" not in configured.data
+        assert "rolling_price_hours" not in configured.data
     finally:
         await hass.async_block_till_done()
         for configured in hass.config_entries.async_entries(DOMAIN):

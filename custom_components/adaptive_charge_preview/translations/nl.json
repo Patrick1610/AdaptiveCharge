@@ -14,7 +14,11 @@
           "price_source": {
             "name": "Elektriciteitsprijs",
             "data": {
-              "price_entity": "Tariefbron"
+              "price_entity": "Tariefbron",
+              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
+            },
+            "data_description": {
+              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden."
             }
           },
           "charger_connections": {
@@ -98,7 +102,11 @@
           "price_source": {
             "name": "Elektriciteitsprijs",
             "data": {
-              "price_entity": "Tariefbron"
+              "price_entity": "Tariefbron",
+              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
+            },
+            "data_description": {
+              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden."
             }
           },
           "charger_connections": {
@@ -184,6 +192,7 @@
       "finish_control_cleanup_first": "Rond eerst de eigen laadactie en limietherstel af voordat je deze bediening wijzigt."
     },
     "error": {
+      "rolling_price_source_required": "Kies een bron met kwartierprijzen en voer hele uren in.",
       "preview_source": "Kies een bestaande bronentiteit; AdaptiveCharge-uitvoer kan geen eigen invoer zijn."
     }
   },

@@ -1,4 +1,4 @@
-# AdaptiveCharge 5.2 — laadplanning en economische Green-keuze
+# AdaptiveCharge 5.3 — laadplanning en goedkoop laden
 
 Deze beta bundelt planning rond een gedeelde laadpaal met afzonderlijke
 voertuigprofielen met twee manieren om bereik te berekenen. Kies bij de laadpaal
@@ -11,6 +11,11 @@ meer oplevert dan het tijdgewogen gemiddelde van de complete bekende dagen.
 Bij een vertrek buiten de bekende tarieven kiest vroege inkoop alleen kwartieren
 onder dat gemiddelde minus een instelbare centaftrek. Noodzakelijk deadline-laden
 houdt voorrang. Zie [economische planning](docs/ECONOMISCHE_PLANNING.md).
+
+Met [**Goedkoop laden zonder opdracht**](docs/CONTROL.md#goedkoop-laden-zonder-opdracht)
+kan een aangesloten auto automatisch laden als de all-in kwartierprijs onder het
+rollende gemiddelde ligt. Het standaardvenster is 168 uur (7 dagen). De
+hoofdschakelaar en de ingestelde autolimiet blijven gelden.
 
 Zonder bruikbare prijzen plant hij één aaneengesloten blok dat eindigt bij vertrek.
 Drie uur laden voor 06:15 begint dan om 03:15, zonder extra prijsplanreserve.
@@ -42,7 +47,7 @@ sluiten de opdracht af. De maximale Manual-laadtijd geldt per opdracht.
 
 Voeg `Patrick1610/AdaptiveCharge` zo nodig toe als custom repository van het type
 **Integration**. Zet bij die repository **Show beta versions** aan, open opnieuw
-downloaden en kies expliciet `v5.2.0b12`. Met beta's ingeschakeld biedt HA Marketplace ook
+downloaden en kies expliciet `v5.3.0b1`. Met beta's ingeschakeld biedt HA Marketplace ook
 latere beta's aan; gebruik geen onbedoelde automatische upgrade.
 Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie

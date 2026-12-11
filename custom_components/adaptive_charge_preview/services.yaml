@@ -13,8 +13,9 @@ start:
     target_range_km:
       selector:
         number:
-          min: 0.1
+          min: 20
           max: 2000
+          step: 1
           unit_of_measurement: km
     departure:
       description: ISO-tijd met tijdzone, of now voor direct bijladen.
@@ -35,8 +36,10 @@ set_target:
     target_range_km:
       selector:
         number:
-          min: 0.1
+          min: 20
           max: 2000
+          step: 1
+          unit_of_measurement: km
     departure:
       selector:
         text: null

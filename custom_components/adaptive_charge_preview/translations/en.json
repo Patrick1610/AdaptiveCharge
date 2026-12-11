@@ -14,7 +14,11 @@
           "price_source": {
             "name": "Electricity prices",
             "data": {
-              "price_entity": "Tariff source"
+              "price_entity": "Tariff source",
+              "rolling_price_hours": "Charge below rolling average without a request (hours)"
+            },
+            "data_description": {
+              "rolling_price_hours": "Defaults to 168 hours (7 days). Use 0 to disable. The vehicle charge limit still applies."
             }
           },
           "charger_connections": {
@@ -98,7 +102,11 @@
           "price_source": {
             "name": "Electricity prices",
             "data": {
-              "price_entity": "Tariff source"
+              "price_entity": "Tariff source",
+              "rolling_price_hours": "Charge below rolling average without a request (hours)"
+            },
+            "data_description": {
+              "rolling_price_hours": "Defaults to 168 hours (7 days). Use 0 to disable. The vehicle charge limit still applies."
             }
           },
           "charger_connections": {
@@ -184,6 +192,7 @@
       "finish_control_cleanup_first": "Finish the owned charge action and limit restoration before changing these bindings."
     },
     "error": {
+      "rolling_price_source_required": "Select a source with quarter-hour prices and use a whole number of hours.",
       "preview_source": "Select an existing source entity; AdaptiveCharge output cannot be its own input."
     }
   },

@@ -24,10 +24,13 @@
   keep the protected branches behind the normal PR process.
 - Never claim live commissioning from a published release or passing software tests.
 - The default-disabled path must issue no actuator services or source/helper writes.
-  Only `control.py` may call the configured actuator allowlist after explicit
-  Master/Start authority and native-controller exclusion. The separately enabled
+  Only `control.py` may call the configured actuator allowlist after a valid
+  authority check and native-controller exclusion. Explicit vehicle requests
+  require Master and Start. The separately enabled
   idle Green price filter may hold/release only its own attachment-bound Green
-  pause under Master authority; it never grants Manual or a vehicle limit write.
+  pause under Master authority. The rolling import price option may take
+  temporary control of the charger under Master authority without a vehicle
+  request. Its authority covers the charger mode and switch only.
   Never change phases,
   amperage, source values or another controller's helpers.
 - This beta is distributed as a custom repository, not submitted to the default

@@ -11,12 +11,13 @@ from homeassistant.helpers import selector
 from homeassistant.helpers import entity_registry as er
 import voluptuous as vol
 
-from .const import AI_OPTIMISATION, DOMAIN, SELF_CONSUMPTION
+from .const import AI_OPTIMISATION, DEFAULT_ROLLING_PRICE_HOURS, DOMAIN, MAX_ROLLING_PRICE_HOURS, SELF_CONSUMPTION
+from .core.models import finite
 from .sources import SourceBindingError, charger_settings, uses_plug_identity, validate_source_bindings
 
 
 CHARGER_SECTIONS = {
-    "price_source": ("price_entity",),
+    "price_source": ("price_entity", "rolling_price_hours"),
     "charger_connections": (
         "meter_entity", "plug_entity",
         "control_mode_entity", "charger_switch_entity", "control_feedback_entity",
@@ -136,6 +137,11 @@ def charger_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     fields[vol.Required("maximum_command_kwh", default=data.get("maximum_command_kwh", 30))] = vol.All(vol.Coerce(float), vol.Range(min=0.1, max=100))
     for key in ("economic_enabled", "idle_green_price_filter", "charger_fault_recovery"):
         fields[vol.Required(key, default=data.get(key,False))] = bool
+    rolling_price_default = DEFAULT_ROLLING_PRICE_HOURS if data.get("price_interval_min", 15) == 15 else 0
+    fields[vol.Required("rolling_price_hours", default=data.get("rolling_price_hours", rolling_price_default))] = selector.NumberSelector(
+        selector.NumberSelectorConfig(min=0, max=MAX_ROLLING_PRICE_HOURS, step=1,
+                                      mode=selector.NumberSelectorMode.BOX, unit_of_measurement="h")
+    )
     fields[vol.Required("early_offset_cents", default=data.get("early_offset_cents",0))] = selector.NumberSelector(selector.NumberSelectorConfig(min=0,max=100,step=.1,mode=selector.NumberSelectorMode.BOX,unit_of_measurement="ct/kWh"))
     fields[vol.Required("export_contract", default=data.get("export_contract", "unknown"))] = selector.SelectSelector(
         selector.SelectSelectorConfig(options=["unknown", "column", "zonneplan"], translation_key="export_contract")
@@ -192,13 +198,24 @@ def charger_data(user_input: dict[str, Any], stored: dict[str, Any]) -> dict[str
             cleared.discard("zonneplan_market_price_entity")
         for name in cleared:
             data.pop(name, None)
+    if "price_source" in user_input:
+        if not data.get("price_entity"):
+            data.pop("rolling_price_hours", None)
+        elif data.get("price_interval_min", 15) == 15:
+            data.setdefault("rolling_price_hours", DEFAULT_ROLLING_PRICE_HOURS)
     return data
 
 
 def charger_source_errors(hass: Any, data: dict[str, Any]) -> dict[str, str]:
     """Show validation in the form even when the offending section is folded."""
-    return {"base" if any(key in names for names in CHARGER_SECTIONS.values()) else key: message
-            for key, message in source_errors(hass, data).items()}
+    errors = {"base" if any(key in names for names in CHARGER_SECTIONS.values()) else key: message
+              for key, message in source_errors(hass, data).items()}
+    hours = finite(data.get("rolling_price_hours", 0))
+    if hours is None or not 0 <= hours <= MAX_ROLLING_PRICE_HOURS or hours and (
+        not data.get("price_entity") or hours != int(hours) or data.get("price_interval_min", 15) != 15
+    ):
+        errors.setdefault("base", "rolling_price_source_required")
+    return errors
 
 
 def vehicle_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
