@@ -8,6 +8,7 @@ import asyncio
 import pytest
 from homeassistant.core import Context, Event
 from homeassistant.config_entries import ConfigSubentry
+from homeassistant.helpers.event import async_track_state_change_event
 
 from custom_components.adaptive_charge_preview.const import AI_OPTIMISATION
 from custom_components.adaptive_charge_preview.coordinator import PreviewCoordinator
@@ -388,6 +389,9 @@ async def test_ai_never_recredits_energy_when_a_delayed_soc_update_arrives(tmp_p
         allowance = request.anchor_need
         capture = datetime.now(timezone.utc)
         set_meter(hass, 106)
+        # HA can stamp both inputs at the same clock tick. This scenario needs
+        # a meter report known to be newer than the subsequently delivered SOC.
+        hass.states.get("sensor.iq_energy").last_reported = capture + timedelta(seconds=1)
         await tick(c)
         hass.states.async_set("sensor.tesla_soc", 53, {"unit_of_measurement": "%"})
         hass.states.async_set("sensor.tesla_range", 212, {"unit_of_measurement": "km"})
@@ -522,6 +526,171 @@ async def test_ai_unplug_retires_latched_stop_even_if_charger_token_is_cached(tm
         await tick(c, 3)
         assert calls == [("switch", "off")]
     finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_first", [False, True])
+async def test_ai_unplug_restores_an_owned_manual_mode_once(tmp_path, stop_first):
+    hass, c, vehicle, calls = await controlled(tmp_path, ai=True, cable_identity=True)
+    try:
+        await tick(c, 3)
+        assert calls == [("mode", "Manual"), ("switch", "on")]
+        if stop_first:
+            await c.async_preview_action("stop", vehicle, {})
+            await tick(c, 3)
+            assert calls[-1] == ("switch", "off")
+            assert hass.states.is_state("select.ev_mode", "Manual")
+            assert c.control.grant["manual_mode_owned"] and not c.control.owned_manual
+        expected = [*calls, ("mode", "Smart")]
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        hass.states.async_set("switch.ev_charger", "off")
+        await hass.async_block_till_done()
+        if not stop_first:
+            await tick(c)
+            assert calls == expected[:-1]  # The independent meter still reports charging.
+        hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+        await tick(c, 3)
+        assert c.sessions[vehicle].terminal
+        assert c.control.grant["ai_detached"]
+        assert "unplug_restore" not in c.control.grant
+        assert calls == expected
+
+        hass.states.async_set("binary_sensor.evse_plug", "on")
+        await hass.async_block_till_done()
+        await tick(c, 3)
+        assert c.sessions[vehicle].terminal and calls == expected
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["replug", "foreign", "external_mode"])
+async def test_ai_unplug_rechecks_ownership_and_cable_before_smart_write(tmp_path, interrupt):
+    hass, c, vehicle, calls = await controlled(tmp_path, ai=True, cable_identity=True)
+    try:
+        await tick(c, 3)
+        expected = calls.copy()
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+
+        async def change_while_saving(data):
+            cleanup = (c.control.grant or {}).get("unplug_restore")
+            if not cleanup or cleanup["sent"] is None:
+                return
+            if interrupt == "replug":
+                hass.states.async_set("binary_sensor.evse_plug", "on")
+            elif interrupt == "foreign":
+                hass.states.async_set("input_boolean.legacy_master", "on")
+            else:
+                c.control._service_seen(Event("call_service", {
+                    "domain": "select", "service": "select_option",
+                    "service_data": {"entity_id": "select.ev_mode", "option": "Manual"},
+                }, context=Context(user_id="driver")))
+
+        c.store.async_save.side_effect = change_while_saving
+        await tick(c, 3)
+        assert c.sessions[vehicle].terminal and calls == expected
+        assert "unplug_restore" not in (c.control.grant or {})
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ai", [False, True])
+async def test_vehicle_departure_waits_for_charger_unplug_before_mode_restore(tmp_path, ai):
+    hass, c, vehicle, calls = await controlled(tmp_path, ai=ai, cable_identity=True)
+    tracker = "device_tracker.test_car"
+    unsub = async_track_state_change_event(hass, [tracker], c._source_changed)
+    try:
+        subentry = c.entry.subentries[vehicle]
+        object.__setattr__(subentry, "data", MappingProxyType({**subentry.data, "home_entity": tracker}))
+        hass.states.async_set(tracker, "home")
+        await tick(c, 3)
+        expected = calls.copy()
+        assert expected == [("mode", "Manual"), ("switch", "on")]
+
+        hass.states.async_set(tracker, "unavailable")
+        await hass.async_block_till_done()
+        await tick(c)
+        assert not c.sessions[vehicle].terminal
+        hass.states.async_set(tracker, "home")
+        hass.states.async_set(tracker, "not_home", {"measured_at": "2020-01-01T00:00:00Z"})
+        await hass.async_block_till_done()
+        await tick(c)
+        assert not c.sessions[vehicle].terminal
+        hass.states.async_set(tracker, "home")
+        hass.states.async_set(tracker, "Work")
+        await hass.async_block_till_done()
+        await tick(c, 2)
+        assert c.sessions[vehicle].reason == "vehicle_departed"
+        if ai:
+            assert c.control.idle_blocked
+        else:
+            assert c.control.status == "waiting_charger_unplug_after_vehicle_departure"
+        assert hass.states.is_state("binary_sensor.evse_plug", "on")
+        assert calls == expected
+
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+        await tick(c, 3)
+        restore_calls = [("mode", "Smart")] if ai else [("switch", "off"), ("mode", "Green")]
+        assert calls == [*expected, *restore_calls]
+    finally:
+        unsub()
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_sent_unplug_smart_is_not_replayed_after_reload_or_replug(tmp_path):
+    hass, c, vehicle, calls = await controlled(tmp_path, ai=True, cable_identity=True)
+    reloaded = None
+    try:
+        await tick(c, 3)
+
+        async def late_mode_feedback(call):
+            calls.append(("mode", call.data["option"]))
+
+        hass.services.async_register("select", "select_option", late_mode_feedback)
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+        await hass.async_block_till_done()
+        await tick(c)
+        expected = [("mode", "Manual"), ("switch", "on"), ("mode", "Smart")]
+        assert calls == expected
+
+        saved = c._store_data()
+        await c.async_shutdown()
+        reloaded = PreviewCoordinator(hass, c.entry)
+        reloaded.store.async_load = AsyncMock(return_value=saved)
+        reloaded.store.async_save = AsyncMock()
+        reloaded.store.async_delay_save = Mock()
+        reloaded.async_request_refresh = AsyncMock()
+        await reloaded.async_initialize()
+        hass.states.async_set("binary_sensor.evse_plug", "on")
+        await hass.async_block_till_done()
+        await tick(reloaded, 3)
+        with pytest.raises(ValueError, match="finish_previous_cleanup_first"):
+            await reloaded.async_preview_action("start", vehicle, {"departure": "now"})
+        assert calls == expected and reloaded.sessions[vehicle].terminal
+
+        hass.states.async_set("select.ev_mode", "Smart", {"options": ["Smart", "Manual"]})
+        hass.states.async_set("sensor.ev_feedback", "Smart", {
+            "requested_mode": None, "preferred_mode": "SMART_CHARGING", "effective_mode": "SMART_CHARGING",
+        })
+        hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+        await tick(reloaded)
+        await reloaded.async_preview_action("start", vehicle, {"departure": "now"})
+        assert calls == expected and not reloaded.sessions[vehicle].terminal
+    finally:
+        if reloaded:
+            await reloaded.async_shutdown()
         await close(hass, c)
 
 

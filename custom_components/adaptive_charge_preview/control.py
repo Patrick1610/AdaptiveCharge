@@ -136,9 +136,18 @@ class ChargerControl:
             self.fault = "invalid_stored_control_authority"
             return
         if grant is not None and (grant.get("enphase_profile", SELF_CONSUMPTION) not in (SELF_CONSUMPTION, AI_OPTIMISATION)
-                                  or any(type(grant.get(k, False)) is not bool for k in ("ai_stop_latched", "ai_stop_confirmed", "ai_detached"))):
+                                  or any(type(grant.get(k, False)) is not bool for k in ("ai_stop_latched", "ai_stop_confirmed", "ai_detached", "manual_mode_owned"))):
             self.fault = "invalid_stored_control_authority"
             return
+        if grant is not None and "unplug_restore" in grant:
+            cleanup = grant["unplug_restore"]
+            if (grant.get("enphase_profile") != AI_OPTIMISATION or not grant.get("ai_detached")
+                    or not grant.get("manual_mode_owned") or not isinstance(cleanup, dict)
+                    or "sent" not in cleanup or not number(cleanup.get("edge")) or cleanup["edge"] <= 0
+                    or cleanup.get("sent") is not None and (
+                        not number(cleanup["sent"]) or cleanup["sent"] < cleanup["edge"])):
+                self.fault = "invalid_stored_unplug_restore"
+                return
         if grant is not None and grant.get("start_watch_since") is not None and not number(grant["start_watch_since"]):
             self.fault = "invalid_stored_control_authority"
             return
@@ -269,15 +278,24 @@ class ChargerControl:
         if self._ai_grant and not self.grant.get("ai_detached"):
             self.grant["ai_stop_latched"] = True
 
-    def physical_unplug_observed(self, edge: float | None = None) -> None:
-        """End the old command, retain the charger's own Green cleanup debt."""
-        if self.green_hold:
-            self.green_hold.update(release_required=True,release_reason="physical_unplug")
-        self.idle_blocked = False
-        self._green_interrupt = False
-        self._price_stop_requested = False
+    def attachment_ended(self, edge: float, *, charger_unplugged: bool, departed: bool) -> None:
+        """Retire the request's authority and remember an owned Manual mode."""
+        if not departed:
+            if self.green_hold:
+                self.green_hold.update(release_required=True,release_reason="physical_unplug")
+            self.idle_blocked = False
+            self._green_interrupt = False
+            self._price_stop_requested = False
         request = self.coordinator.sessions.get(self.grant["vehicle_id"]) if self._ai_grant else None
-        if request and (edge is None or edge >= request.started_at - 1):
+        if request and edge >= request.started_at and self.owns(request.vehicle_id, terminal=True):
+            if self.owned_manual:
+                self.grant["manual_mode_owned"] = True  # Also recognizes ownership saved by older releases.
+            if charger_unplugged and self.grant.get("manual_mode_owned"):
+                self.grant.setdefault("unplug_restore", {"edge": edge, "sent": None})
+            if not charger_unplugged:
+                # The shared cable still has to report a physical unplug before
+                # idle automation can acquire a different attachment.
+                self.block_idle_for_connection()
             # The cable stop ended authority. Never carry a pending Smart or
             # Manual transition onto a later vehicle, even after a reload.
             if self.grant["manual_since"] is not None:
@@ -316,7 +334,7 @@ class ChargerControl:
     @callback
     def _wake(self, _now: datetime) -> None:
         if not self._closed and (self.enabled or self.owned_manual or self.pending or self.green_hold or self.price_charge
-                                 or self._ai_grant and self.grant.get("ai_stop_latched")):
+                                 or self._ai_grant and (self.grant.get("ai_stop_latched") or self.grant.get("unplug_restore"))):
             self.hass.async_create_task(self.coordinator.async_request_refresh())
 
     def _targets(self, service_data: dict[str, Any], entity_id: str | None) -> bool:
@@ -441,6 +459,8 @@ class ChargerControl:
             elif event["kind"] == "mode":
                 self.fault = "external_mode_command_requires_new_start"
                 self.owned_manual, self.pending = False, None
+                self.grant.pop("manual_mode_owned", None)
+                self.grant.pop("unplug_restore", None)
             await self.coordinator._save(immediate=True)
 
     def _retire_limit(self, reason: str, obligation: dict[str, Any] | None = None) -> None:
@@ -539,6 +559,10 @@ class ChargerControl:
             return None
         if reason := self.interlock(check_grant=self.owned_manual):
             raise ValueError(reason)
+        unplug_restore = self.grant and self.grant.get("unplug_restore")
+        sent = unplug_restore and unplug_restore["sent"]
+        if sent and dt_util.utcnow().timestamp() - sent < FEEDBACK_TIMEOUT and not self._mode_confirmed("Smart", sent):
+            raise ValueError("finish_previous_cleanup_first")
         snapshot = vehicle_snapshot(self.hass, self.coordinator.profile(vehicle_id), self.config)
         if snapshot.shared_connected is not True or not snapshot.connection_id:
             raise ValueError("selected_vehicle_not_connected")
@@ -547,7 +571,7 @@ class ChargerControl:
         if cable_handover:
             previous = self.coordinator.sessions.get(self.grant["vehicle_id"])
             detached = self.grant.get("ai_detached") or previous and previous.terminal and previous.reason in {
-                "physical_charger_unplug_edge", "vehicle_disconnected",
+                "physical_charger_unplug_edge", "vehicle_disconnected", "vehicle_departed",
             }
             if not detached and (self.ai_stop_latched or snapshot.connected is not True
                     or snapshot.home is False or self.coordinator.other_vehicle_connected(vehicle_id)):
@@ -591,6 +615,10 @@ class ChargerControl:
             self.grant["manual_since"] = request.started_at
         if self.config.get("enphase_profile") == AI_OPTIMISATION:
             self.grant["enphase_profile"] = AI_OPTIMISATION
+            if (not previous or not previous.get("ai_detached")) and (
+                self.owned_manual or old.get("manual_mode_owned")
+            ):
+                self.grant["manual_mode_owned"] = True
             self.grant["cap_checked_at"] = request.started_at
             if request.origin_meter is None:
                 request.origin_meter = meter_kwh(self.hass, self.config.get("meter_entity"), request.started_at)
@@ -645,6 +673,66 @@ class ChargerControl:
 
     def _connection_id(self) -> str | None:
         return connection_identity(self.hass, self.config)
+
+    def _can_restore_unplugged_smart(self, edge: float, now: float) -> bool:
+        cfg = self.config
+        plug = state(self.hass, cfg.get("plug_entity"))
+        online = state(self.hass, cfg.get("charger_connectivity_entity"))
+        if (not plug or plug.state != "off" or plug.last_changed.timestamp() != edge
+                or cfg.get("charger_connectivity_entity") and (not online or online.state != "on")
+                or self._external_mode or self.fault in OWNERSHIP_LOST or self.interlock()
+                or not self.owns(self.grant["vehicle_id"], terminal=True)
+                or self.price_charge or self.green_hold
+                or any(not request.terminal for request in self.coordinator.sessions.values())):
+            return False
+        power = physical_power(self.hass, cfg, now)
+        selected = state(self.hass, cfg.get("control_mode_entity"))
+        return bool(power["fresh"] and power["independent"] and not power["positive"]
+                    and power["received_at"] >= edge - 2
+                    and self._mode_confirmed("Manual") and selected
+                    and "Smart" in (selected.attributes.get("options") or ())
+                    and self.hass.services.has_service("select", "select_option"))
+
+    async def _restore_unplugged_smart(self, now: float) -> bool:
+        """Return the free charger to Smart once, independently of any request."""
+        cleanup = self.grant and self.grant.get("unplug_restore")
+        if not cleanup:
+            return False
+        edge, sent = cleanup["edge"], cleanup["sent"]
+        plug = state(self.hass, self.config.get("plug_entity"))
+        selected = state(self.hass, self.config.get("control_mode_entity"))
+        attachment_changed = plug and (plug.state == "on"
+                                       or plug.state == "off" and plug.last_changed.timestamp() != edge)
+        if (self._external_mode or self.foreign_reason() or self.fault in OWNERSHIP_LOST
+                or sent is None and attachment_changed
+                or selected and selected.state in {"Green", "Scheduled"}):
+            self.status = "unplug_smart_restore_superseded"
+        elif self._mode_confirmed("Smart", sent):
+            self.status = "unplug_smart_confirmed"
+        elif now - (sent if sent is not None else edge) >= FEEDBACK_TIMEOUT:
+            self.status = "unplug_smart_unconfirmed"
+        else:
+            self.status = "waiting_unplug_smart_feedback" if sent is not None else "waiting_unplug_smart_restore"
+            if sent is None and self._can_restore_unplugged_smart(edge, now):
+                cleanup["sent"] = now
+                await self.coordinator._save(immediate=True)
+                try:
+                    await self._call("select", "select_option", self.config["control_mode_entity"],
+                                     option="Smart", unplug_restore=True)
+                except DispatchRefused:
+                    cleanup["sent"] = None
+                    await self.coordinator._save(immediate=True)
+                    return True
+                except (TimeoutError, HomeAssistantError, ValueError):
+                    _LOGGER.warning("Unplug Smart restore has no service confirmation; waiting for charger feedback")
+                self.status = "waiting_unplug_smart_feedback"
+            return True
+        self.grant.pop("unplug_restore")
+        self.grant.pop("manual_mode_owned", None)
+        await self.coordinator._save(immediate=True)
+        if self.status == "unplug_smart_unconfirmed":
+            await self._notify_fault(self.status)
+        return True
 
     def _mode_confirmed(self, option: str, sent: float | None = None) -> bool:
         cfg = self.grant["binding"] if self.owned_manual and self.grant else self.config
@@ -732,7 +820,17 @@ class ChargerControl:
         async with asyncio.timeout(SERVICE_TIMEOUT):
             await self.hass.services.async_call(domain, service, {"entity_id": entity_id, **values}, blocking=True, context=context)
 
-    async def _call(self, domain: str, service: str, entity_id: str, **values: Any) -> None:
+    async def _call(self, domain: str, service: str, entity_id: str, *, unplug_restore: bool = False,
+                    **values: Any) -> None:
+        if unplug_restore:
+            cleanup = self._ai_grant and self.grant.get("unplug_restore")
+            if (not cleanup or cleanup["sent"] is None
+                    or (domain, service, values.get("option")) != ("select", "select_option", "Smart")
+                    or entity_id != self.config.get("control_mode_entity")
+                    or not self._can_restore_unplugged_smart(cleanup["edge"], dt_util.utcnow().timestamp())):
+                raise DispatchRefused("unplug_smart_authority_changed")
+            await self._dispatch(domain, service, entity_id, **values)
+            return
         negative = (domain, service) == ("switch", "turn_off") or domain == "select" and values.get("option") == "Green"
         smart = domain == "select" and values.get("option") == "Smart"
         obligation = next((item for item in [*self.dormant_limits, *([self.limit] if self.limit else [])] if domain == "number" and entity_id == item["entity_id"] and values.get("value") == item["original"] and item.get("restore_pending")), None)
@@ -836,6 +934,8 @@ class ChargerControl:
             self.grant["manual_since"] = None
         if self.grant:
             self.grant["start_watch_since"] = None
+            if status == "smart_confirmed":
+                self.grant.pop("manual_mode_owned", None)
         self.owned_manual, self.pending = False, None
         if self.limit is None:
             self._cleanup_required = False
@@ -1055,7 +1155,10 @@ class ChargerControl:
                 self.status = "waiting_existing_mode_feedback"
                 return
             owned_before = self.owned_manual
+            mode_owned_before = self.grant.get("manual_mode_owned")
             self.owned_manual = True
+            if self._ai_grant:
+                self.grant["manual_mode_owned"] = True
             prior_manual_since = self.grant.get("manual_since")
             if self.grant and self.grant.get("manual_since") is None:
                 self.grant["manual_since"] = now
@@ -1065,6 +1168,8 @@ class ChargerControl:
             except DispatchRefused:
                 self.owned_manual, self.pending = owned_before, None
                 self.grant["manual_since"] = prior_manual_since
+                if not mode_owned_before:
+                    self.grant.pop("manual_mode_owned", None)
                 raise  # No Manual service was issued, so no charger cleanup is owed.
             self.status = "waiting_manual_feedback"
             return
@@ -1244,7 +1349,7 @@ class ChargerControl:
         binding["enphase_profile"] = config.get("enphase_profile", SELF_CONSUMPTION)
         return binding
 
-    def _price_attachment(self) -> tuple[str | None, bool]:
+    def _physical_attachment(self) -> tuple[str | None, bool]:
         """Return the physical cable identity and whether it is positively unplugged."""
         cfg = self.config
         online = state(self.hass, cfg.get("charger_connectivity_entity"))
@@ -1279,7 +1384,7 @@ class ChargerControl:
                 raise DispatchRefused("price_charge_authority_changed")
             if any(event.get("takeover") for event in self._events):
                 raise DispatchRefused("price_charge_user_took_over")
-            attachment, unplugged = self._price_attachment()
+            attachment, unplugged = self._physical_attachment()
             check_at = dt_util.utcnow().timestamp()
             power = physical_power(self.hass, cfg, check_at)
             stopped = self._price_charger_stopped(power)
@@ -1353,7 +1458,7 @@ class ChargerControl:
     async def _price_charge_step(self, result: dict[str, Any], now: float, *, releasing: bool = False) -> bool:
         """Run cable-only automatic charging under separate ownership from vehicle requests."""
         charge, cfg = self.price_charge, self.config
-        attachment, unplugged = self._price_attachment()
+        attachment, unplugged = self._physical_attachment()
         policy = result.get("rolling_price_policy", {})
         if (policy.get("enabled") or charge) and unplugged:
             if (self.enabled and not (self.owned_manual or self.pending or self.ai_stop_latched)
@@ -1708,6 +1813,8 @@ class ChargerControl:
             await self._notify_fault()
         if self.price_charge_audit == "price_charge_invalid_stored_authority":
             await self._notify_fault(self.price_charge_audit)
+        if await self._restore_unplugged_smart(now):
+            return
         self._assess_caps(result,now)
         request = self.coordinator.sessions.get(self.grant["vehicle_id"]) if self.grant else None
         if self.limit and not self.owned_manual and self.pending is None and (not self.enabled or request is None or request.terminal or self.fault):
@@ -1765,6 +1872,11 @@ class ChargerControl:
                 await self.coordinator._save(immediate=True)
             await self._notify_fault()
             return
+        if request and request.reason == "vehicle_departed" and not self._ai_grant and self.owned_manual:
+            _, unplugged = self._physical_attachment()
+            if not unplugged:
+                self.status = "waiting_charger_unplug_after_vehicle_departure"
+                return
         if await self._enforce_ai_stop(request, now):
             self.schedule(result, now)
             return

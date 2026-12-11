@@ -40,8 +40,11 @@ AdaptiveCharge gebruikt de actuele kabelstatus voor een geplande laadpauze.
 De Enphase-entiteit `Last Session` wordt bij een update als invoer verwijderd.
 Een bestaande eigen koppeling voor een actuele aansluitidentiteit blijft beschikbaar.
 Een nieuwe Start voor een andere auto vervangt de vorige opdracht zodra de
-autowissel en de overdracht veilig zijn. Stop en een waargenomen ontkoppeling
-sluiten de opdracht af. De maximale Manual-laadtijd geldt per opdracht.
+autowissel en de overdracht veilig zijn. Stop, bevestigd loskoppelen en vertrek
+volgens de ingestelde voertuigsensor sluiten de opdracht af. Bij Enphase
+AI-optimalisatie zet AdaptiveCharge een door zichzelf ingestelde Handmatig-modus
+terug naar Slim zodra de laadpaal bevestigd vrij is. Stop houdt het laden op
+dezelfde aansluiting uit. De maximale Manual-laadtijd geldt per opdracht.
 
 ## Installeren via HA Marketplace
 

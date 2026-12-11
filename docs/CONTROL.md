@@ -35,6 +35,14 @@ optimaliseren binnen de voertuiglimiet en het ingestelde opdrachtplafond.
 Stop en dat plafond onderbreken ook Slim. AdaptiveCharge controleert de stop met
 onafhankelijk laadvermogen op dezelfde aansluiting.
 
+Bij bevestigd loskoppelen geeft AdaptiveCharge de paal terug aan Slim als het
+zelf Handmatig heeft gekozen. Daarvoor moet de paal nog vrij zijn en het
+onafhankelijke laadvermogen stilstand bevestigen. Het voert één moduswissel uit
+en wacht op Enphase-terugmelding. De optionele invoer **Auto thuis** kan een
+opdracht van die auto beëindigen bij een recente overgang van thuis naar weg.
+De gedeelde paal wacht ook dan op zijn eigen kabelsignaal voordat hij naar Slim
+mag terugkeren.
+
 ### 5.2.0b7: berekeningswijze in plaats van automerk
 
 De voertuigformulieren noemen de twee methoden **Actueel resterend bereik** en

@@ -103,6 +103,13 @@ def boolean(source: State | None) -> bool | None:
     return {"on": True, "off": False, "home": True, "not_home": False}.get(source.state) if source else None
 
 
+def vehicle_at_home(source: State | None) -> bool | None:
+    """A vehicle tracker can report a named zone away from home."""
+    if source and source.domain == "device_tracker" and source.state not in {"unknown", "unavailable"}:
+        return source.state == "home"
+    return boolean(source)
+
+
 def charger_settings(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Retire historical Enphase session input and unused charger fields."""
     settings = dict(data)
@@ -169,7 +176,7 @@ def vehicle_snapshot(hass: HomeAssistant, profile: dict[str, Any], charger: dict
         measurement(hass, profile.get("battery_entity"), common_capture),
         measurement(hass, profile.get("range_entity"), common_capture),
         measurement(hass, profile.get("limit_entity"), common_capture),
-        soh, connected, boolean(home) if home else None, connection_id,
+        soh, connected, vehicle_at_home(home), connection_id,
         max(edge_times) if edge_times else None,
         boolean(shared),
     )

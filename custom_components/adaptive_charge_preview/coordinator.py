@@ -23,7 +23,7 @@ from .core.planner import plan
 from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
 from .core.session import Session
 from .control import ChargerControl
-from .sources import capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, price_rows, state, uses_plug_identity, validate_source_bindings, vehicle_snapshot, planning_capacity
+from .sources import capture_at, local_time, measurement, meter_kwh, observed_at, physical_power, price_feed_live, price_rows, state, uses_plug_identity, validate_source_bindings, vehicle_at_home, vehicle_snapshot, planning_capacity
 from .tariffs import export_is_known
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_saved: str | None = None
         self._delay_pending = False
         self.control = ChargerControl(self)
-        self._unplug_edges: list[tuple[float, str | None]] = []
+        self._attachment_ends: list[tuple[float, str | None, str]] = []
         self.references: dict[str,tuple] = {}
         self._gateway_online: bool | None = None
         self._connection_gaps: list[float] = []
@@ -140,15 +140,20 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if new.state == "on":
                 self._uncertain_unplug_at = None
             elif new.state == "off" and old.state == "on" and online:
-                self._unplug_edges.append((new.last_updated.timestamp(), None))
+                self._attachment_ends.append((new.last_changed.timestamp(), None, "physical_charger_unplug_edge"))
             elif new.state in {"off","unknown","unavailable"}:
                 self._connection_gaps.append(new.last_updated.timestamp())
                 if new.state == "off" and online:
                     self._uncertain_unplug_at = new.last_updated.timestamp()
-        elif old and new and old.state == "on" and new.state == "off" and uses_plug_identity(self.entry.data):
+        elif old and new and old.state != new.state:
             for vehicle_id, profile in self.profiles.items():
-                if source == profile.get("cable_entity"):
-                    self._unplug_edges.append((capture_at(new) or new.last_changed.timestamp(), vehicle_id))
+                if source == profile.get("cable_entity") and old.state == "on" and new.state == "off" and uses_plug_identity(self.entry.data):
+                    reason = "vehicle_disconnected"
+                elif source == profile.get("home_entity") and vehicle_at_home(old) is True and vehicle_at_home(new) is False:
+                    reason = "vehicle_departed"
+                else:
+                    continue
+                self._attachment_ends.append((capture_at(new) or new.last_changed.timestamp(), vehicle_id, reason))
         self.hass.async_create_task(self.async_request_refresh(), name="adaptive_charge_preview refresh")
 
     async def async_shutdown(self) -> None:
@@ -345,32 +350,37 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._save(immediate=True)
         await self.async_request_refresh()
 
-    def _process_cable_events(self, now: float, shared: dict[str, Any]) -> None:
+    async def _process_cable_events(self, now: float, shared: dict[str, Any]) -> None:
         """Apply observed disconnects before accounting or a new Start."""
         if self._uncertain_unplug_at is not None and now-self._uncertain_unplug_at >= 5:
             plug_now = state(self.hass,shared.get("plug_entity"))
             charger_now = state(self.hass,shared.get("charger_connectivity_entity"))
             if plug_now and plug_now.state == "off" and (not shared.get("charger_connectivity_entity") or charger_now and charger_now.state == "on"):
-                self._unplug_edges.append((self._uncertain_unplug_at, None))
+                self._attachment_ends.append((plug_now.last_changed.timestamp(), None, "physical_charger_unplug_edge"))
                 self._uncertain_unplug_at = None
         for gap in self._connection_gaps:
             for request in self.sessions.values():
                 if not request.terminal and gap >= request.started_at-1:
                     request.connection_gap_since = request.connection_gap_since or gap
         self._connection_gaps.clear()
-        for edge, vehicle_id in self._unplug_edges:
-            if edge > now + MAX_CLOCK_SKEW:
+        ended = False
+        for edge, vehicle_id, reason in self._attachment_ends:
+            if edge > now + MAX_CLOCK_SKEW or reason == "vehicle_departed" and edge < now - MAX_EVSE_AGE:
                 continue
             edge = min(edge, now)
             for request in self.sessions.values():
                 if (vehicle_id is None or request.vehicle_id == vehicle_id) and not request.terminal and edge >= request.started_at:
-                    request.stop("physical_charger_unplug_edge" if vehicle_id is None else "vehicle_disconnected")
+                    request.stop(reason)
+                    ended = True
                     if request.source_token:
                         self.suppressed_token = request.source_token
             owner = self.control.grant and self.sessions.get(self.control.grant["vehicle_id"])
             if vehicle_id is None or owner and owner.vehicle_id == vehicle_id and edge >= owner.started_at:
-                self.control.physical_unplug_observed(edge)
-        self._unplug_edges.clear()
+                self.control.attachment_ended(edge, charger_unplugged=vehicle_id is None, departed=reason == "vehicle_departed")
+                ended = True
+        self._attachment_ends.clear()
+        if ended:
+            await self._save(immediate=True)
 
     def other_vehicle_connected(self, selected: str) -> bool:
         """Check for conflicting positive vehicle-cable evidence."""
@@ -419,7 +429,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         rows, price_warnings = price_rows(self.hass, shared, now)
         # Zonneplan marks unresolved export intervals on the rows themselves.
         export_known = shared.get("export_contract") == "zonneplan" or export_is_known(price_warnings)
-        self._process_cable_events(now, shared)
+        await self._process_cable_events(now, shared)
         meter = meter_kwh(self.hass, shared.get("meter_entity"), now)
         meter_observation = measurement(self.hass,shared.get("meter_entity"))
         native, native_token = self._native()
@@ -643,8 +653,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 now = dt_util.utcnow().timestamp()
                 shared = dict(self.entry.data)
                 cable_identity = uses_plug_identity(shared)
-                if cable_identity:
-                    self._process_cable_events(now, shared)
+                await self._process_cable_events(now, shared)
                 authority_snapshot = self.control.validate_start(vehicle_id)
                 profile = {**self.profile(vehicle_id), **overrides}
                 snapshot = vehicle_snapshot(self.hass, profile, shared)
