@@ -30,9 +30,10 @@
   idle Green price filter may hold/release only its own attachment-bound Green
   pause under Master authority. The rolling import price option may take
   temporary control of the charger under Master authority without a vehicle
-  request. Its authority covers the charger mode and switch only.
-  Never change phases,
-  amperage, source values or another controller's helpers.
+  request. This path may use the Enphase charging mode, capped start, stop and
+  Charging Amps control on the same registered charger. Other paths gain no
+  current-setting authority. Never change phases, the charger's Default Charge
+  Level, source values or another controller's helpers.
 - This beta is distributed as a custom repository, not submitted to the default
   HACS catalog. Its repository description/topics are currently absent; the
   available GitHub credentials have write, not admin, access. The HACS Action

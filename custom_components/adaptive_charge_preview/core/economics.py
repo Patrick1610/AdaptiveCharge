@@ -90,6 +90,8 @@ def rolling_import_policy(live: dict[int, float], history: dict[int, float], now
     average = fsum(price / len(previous) for price in prices) if len(prices) == len(previous) else None
     current = live.get(quarter)
     cheap = current is not None and average is not None and current < average - 1e-9
+    full_threshold = average - 0.25 * abs(average) if average is not None else None
+    amps = 16 if cheap and current < full_threshold - 1e-9 else 8 if cheap else 0
     if current is None:
         reason = "current_quarter_price_missing"
     elif average is None:
@@ -102,6 +104,8 @@ def rolling_import_policy(live: dict[int, float], history: dict[int, float], now
         "quarter_end": quarter + PRICE_QUARTER_SECONDS,
         "current_eur_kwh": current,
         "mean_eur_kwh": average,
+        "full_power_below_eur_kwh": full_threshold,
+        "requested_amps": amps,
         "known_quarters": len(prices),
         "required_quarters": len(previous),
         "below_mean": cheap,

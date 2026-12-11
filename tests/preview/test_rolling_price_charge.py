@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from homeassistant.core import Context, State
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.recorder import DATA_INSTANCE
 
 from custom_components.adaptive_charge_preview.control import FEEDBACK_TIMEOUT
@@ -16,6 +17,9 @@ from custom_components.adaptive_charge_preview.core.models import Tariff
 from custom_components.adaptive_charge_preview.price_history import recorded_import_quarters
 
 from .test_control import close, controlled, tick
+
+CHARGING_AMPS = "number.test_ev_amps"
+AMP_ATTRIBUTES = {"unit_of_measurement": "A", "min": 6, "max": 16, "step": 1}
 
 
 def test_full_rolling_window_excludes_the_current_quarter_and_accepts_negative_prices():
@@ -31,6 +35,16 @@ def test_full_rolling_window_excludes_the_current_quarter_and_accepts_negative_p
     assert not quarter_imports([Tariff(quarter, quarter + 3600, .20, 0, 0)])
     assert not quarter_imports([Tariff(quarter, quarter + 900, .20, 0, 0),
                                 Tariff(quarter + 100, quarter + 900, .30, 0, 0)])
+
+
+@pytest.mark.parametrize("average,current,amps", [
+    (.40, .40, 0), (.40, .39, 8), (.40, .30, 8), (.40, .299, 16),
+    (-.04, -.04, 0), (-.04, -.05, 8), (-.04, -.051, 16), (0, -.01, 16),
+])
+def test_price_thresholds(average, current, amps):
+    quarter = 1_800_000_000
+    history = {start: average for start in range(quarter - 168 * 3600, quarter, 900)}
+    assert rolling_import_policy({quarter: current}, history, quarter, 168)["requested_amps"] == amps
 
 
 def prices(hass, current: float) -> None:
@@ -49,7 +63,133 @@ async def idle_charger(tmp_path, *, ai: bool):
     object.__setattr__(coordinator.entry, "data", MappingProxyType({
         **coordinator.entry.data, "price_entity": "sensor.price", "rolling_price_hours": 1,
     }))
+    registry = er.async_get(hass)
+    hass.config_entries._entries[coordinator.entry.entry_id] = coordinator.entry
+    device = dr.async_get(hass).async_get_or_create(config_entry_id=coordinator.entry.entry_id,
+                                                   identifiers={("enphase_ev", "test-iq-charger")})
+    hass.states.async_remove("switch.ev_charger")
+    registry.async_get_or_create("switch", "enphase_ev", "switch", suggested_object_id="ev_charger",
+                                 device_id=device.id, translation_key="charging")
+    hass.states.async_set("switch.ev_charger", "off")
+    registry.async_get_or_create("number", "enphase_ev", "amps", suggested_object_id="test_ev_amps",
+                                 device_id=device.id, translation_key="charging_amps")
+    hass.states.async_remove("binary_sensor.ev_charging")
+    registry.async_get_or_create("binary_sensor", "enphase_ev", "charging", suggested_object_id="ev_charging",
+                                 device_id=device.id, translation_key="charging")
+    hass.states.async_set("binary_sensor.ev_charging", "off")
+    hass.states.async_set(CHARGING_AMPS, 16, AMP_ATTRIBUTES)
+
+    async def enphase_start(call):
+        assert call.data["entity_id"] == "switch.ev_charger"
+        amps = call.data["charging_level"]
+        calls.append(("capped_start", amps))
+        hass.states.async_set("switch.ev_charger", "on", context=call.context)
+        hass.states.async_set("binary_sensor.ev_charging", "on")
+        hass.states.async_set(CHARGING_AMPS, amps, AMP_ATTRIBUTES)
+        hass.states.async_set("sensor.hw_power", amps * 690, {"unit_of_measurement": "W"})
+
+    async def enphase_stop(call):
+        assert call.data["entity_id"] == "switch.ev_charger"
+        calls.append(("switch", "off"))
+        hass.states.async_set("switch.ev_charger", "off", context=call.context)
+        hass.states.async_set("binary_sensor.ev_charging", "off")
+        hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+        hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+
+    hass.services.async_register("enphase_ev", "start_charging", enphase_start)
+    hass.services.async_register("switch", "turn_off", enphase_stop)
+    assert coordinator.control._price_amps_source() is not None, list(registry.entities)
     return hass, coordinator, vehicle, calls
+
+
+@pytest.mark.asyncio
+async def test_half_power_is_set_before_manual_and_an_expensive_quarter_holds_the_outlet_off(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .25)
+        await tick(c)
+        assert calls == [("limit", 8)]
+        await tick(c, 4)
+        assert calls == [("limit", 8), ("mode", "Manual"), ("capped_start", 8)]
+        prices(hass, .40)
+        await tick(c, 5)
+        assert calls[-2:] == [("switch", "off"), ("limit", 16)]
+        assert c.control.price_charge["phase"] == "parked"
+        prices(hass, .20)
+        await tick(c, 4)
+        assert calls[-1] == ("capped_start", 16)
+        prices(hass, .24)
+        await tick(c, 6)
+        assert calls[-2:] == [("switch", "off"), ("capped_start", 8)]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        async def uncommanded_power(call):
+            hass.states.async_set("switch.ev_charger", "on")
+            hass.states.async_set("binary_sensor.ev_charging", "on")
+            hass.states.async_set("sensor.hw_power", 11000, {"unit_of_measurement": "W"})
+            hass.states.async_set("select.ev_mode", "Manual", {"options": ["Smart", "Manual"]})
+            hass.states.async_set("sensor.ev_feedback", "Manual", {
+                "requested_mode": None, "preferred_mode": "MANUAL_CHARGING", "effective_mode": "MANUAL_CHARGING",
+            })
+            hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+
+        hass.services.async_register("select", "select_option", uncommanded_power)
+        prices(hass, .25)
+        await tick(c, 8)
+        assert calls == [("limit", 8), ("switch", "off"), ("limit", 16)]
+        assert c.control.idle_blocked and c.control.price_charge["phase"] == "parked"
+        assert c.control.price_charge_audit == "price_charge_amps_exceeded"
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_no_start_without_same_charger_amps_or_when_enphase_still_reports_charging(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .25)
+        hass.states.async_set(CHARGING_AMPS, "unavailable", AMP_ATTRIBUTES)
+        await tick(c, 3)
+        assert c.control.status == "price_charge_amps_unavailable"
+        hass.states.async_set(CHARGING_AMPS, 16, AMP_ATTRIBUTES)
+        hass.states.async_set("binary_sensor.ev_charging", "on")
+        await tick(c, 3)
+        assert not calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_restoring_current_waits_for_enphase_report_after_physical_stop(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        async def physical_stop_without_report(call):
+            calls.append(("switch", "off"))
+            hass.states.async_set("switch.ev_charger", "off", context=call.context)
+            hass.states.async_set("binary_sensor.ev_charging", "off")
+            hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+            old = datetime.now(timezone.utc) - timedelta(seconds=30)
+            hass.states.async_set("sensor.ev_report", old.isoformat())
+
+        hass.services.async_register("switch", "turn_off", physical_stop_without_report)
+        prices(hass, .25)
+        await tick(c, 4)
+        prices(hass, .40)
+        await tick(c, 4)
+        assert calls[-1] == ("switch", "off")
+        assert hass.states.get(CHARGING_AMPS).state == "8"
+        hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+        await tick(c, 4)
+        assert calls[-1] == ("limit", 16)
+        assert c.control.price_charge["phase"] == "parked"
+    finally:
+        await close(hass, c)
 
 
 @pytest.mark.asyncio
@@ -138,14 +278,18 @@ async def test_cable_alone_start_and_price_stop_leave_the_vehicle_limit_alone(tm
         hass.states.async_set("number.tesla_limit", "unavailable")
         prices(hass, .20)
         result = await tick(c, 4)
-        assert calls == [("mode", "Manual"), ("switch", "on")]
+        assert calls == [("mode", "Manual"), ("capped_start", 16)]
         assert result["physical"]["positive"]
         assert result["rolling_price_policy"]["mean_eur_kwh"] == pytest.approx(.30)
         assert c.sessions == {} and c.control.grant is None
 
         prices(hass, .30)
         await tick(c, 5)
-        assert calls == [("mode", "Manual"), ("switch", "on"), ("switch", "off"), ("mode", baseline)]
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off")]
+        assert c.control.price_charge["phase"] == "parked"
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        await tick(c, 4)
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off"), ("mode", baseline)]
         assert c.control.price_charge is None
     finally:
         await close(hass, c)
@@ -170,7 +314,8 @@ async def test_missing_current_tariff_stops_owned_charging_after_restore(tmp_pat
         result = await tick(c, 5)
         assert result["rolling_price_policy"]["current_eur_kwh"] is None
         assert result["rolling_price_policy"]["mean_eur_kwh"] == pytest.approx(.30)
-        assert calls == [("mode", "Manual"), ("switch", "on"), ("switch", "off"), ("mode", "Smart")]
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off")]
+        assert c.control.price_charge["phase"] == "parked"
     finally:
         await close(hass, c)
 
@@ -206,7 +351,7 @@ async def test_new_price_between_mode_confirmation_and_dispatch_cancels_the_star
 
         c.store.async_save.side_effect = change_price_on_persist
         await tick(c, 5)
-        assert calls == [("mode", "Manual"), ("switch", "off"), ("mode", "Smart")]
+        assert calls == [("mode", "Manual"), ("switch", "off")]
     finally:
         await close(hass, c)
 
@@ -220,7 +365,7 @@ async def test_manual_stop_blocks_automatic_restart_until_the_next_connection(tm
         await tick(c, 3)
         await c.async_preview_action("stop", vehicle, {})
         await tick(c, 4)
-        assert calls == [("mode", "Manual"), ("switch", "on"), ("switch", "off")]
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off")]
         assert c.control.idle_blocked
         assert c.control.price_charge["phase"] == "parked"
         if with_power_dropout:
@@ -232,7 +377,7 @@ async def test_manual_stop_blocks_automatic_restart_until_the_next_connection(tm
         hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
         hass.states.async_set("binary_sensor.evse_plug", "on")
         await tick(c, 3)
-        assert calls[-1] == ("switch", "on")
+        assert calls[-1] == ("capped_start", 16)
     finally:
         await close(hass, c)
 
@@ -281,8 +426,8 @@ async def test_external_switch_on_does_not_abandon_an_owned_price_charge(tmp_pat
         assert c.control.price_charge is not None
         prices(hass, .40)
         await tick(c, 4)
-        assert calls == [("mode", "Manual"), ("switch", "on"), ("switch", "on"), ("switch", "off"), ("mode", "Smart")]
-        assert c.control.price_charge is None
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "on"), ("switch", "off")]
+        assert c.control.price_charge["phase"] == "parked"
     finally:
         await close(hass, c)
 
@@ -296,7 +441,7 @@ async def test_loss_of_cable_readback_stops_the_outlet_and_retains_mode_cleanup(
         hass.states.async_set("binary_sensor.evse_plug", "unavailable")
         prices(hass, .40)
         await tick(c, 4)
-        assert calls == [("mode", "Manual"), ("switch", "on"), ("switch", "off")]
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off")]
         assert c.control.price_charge["phase"] == "parked"
         hass.states.async_set("binary_sensor.evse_plug", "off")
         await tick(c, 4)
@@ -313,7 +458,7 @@ async def test_configuration_unload_returns_the_outlet_to_its_baseline(tmp_path)
         prices(hass, .18)
         await tick(c, 3)
         await c.control.prepare_unload()
-        assert calls == [("mode", "Manual"), ("switch", "on"), ("switch", "off"), ("mode", "Smart")]
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off"), ("mode", "Smart")]
         assert c.control.price_charge is None
     finally:
         await close(hass, c)
@@ -325,7 +470,7 @@ async def test_stop_during_mode_handoff_remains_effective_when_cable_readback_dr
     try:
         prices(hass, .18)
         await tick(c, 3)
-        prices(hass, .40)
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "rolling_price_hours": 0}))
         await tick(c, 2)
         assert c.control.price_charge["phase"] == "handoff"
         await c.async_preview_action("stop", vehicle, {})
@@ -395,7 +540,7 @@ async def test_explicit_departure_request_takes_priority_over_cheap_charging(tmp
         await tick(c, 3)
         await c.async_preview_action("start", vehicle, {"target_range_km": 225, "departure": "now"})
         await tick(c, 8)
-        assert calls[:4] == [("mode", "Manual"), ("switch", "on"), ("switch", "off"), ("mode", "Smart")]
+        assert calls[:4] == [("mode", "Manual"), ("capped_start", 16), ("switch", "off"), ("mode", "Smart")]
         assert c.control.price_charge is None
         assert c.control.owns(vehicle)
         assert c.sessions[vehicle].target_km == 225

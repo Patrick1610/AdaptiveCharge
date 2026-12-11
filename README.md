@@ -14,8 +14,9 @@ houdt voorrang. Zie [economische planning](docs/ECONOMISCHE_PLANNING.md).
 
 Met [**Goedkoop laden zonder opdracht**](docs/CONTROL.md#goedkoop-laden-zonder-opdracht)
 kan een aangesloten auto automatisch laden als de all-in kwartierprijs onder het
-rollende gemiddelde ligt. Het standaardvenster is 168 uur (7 dagen). De
-hoofdschakelaar en de ingestelde autolimiet blijven gelden.
+rollende gemiddelde ligt. Het standaardvenster is 168 uur (7 dagen). Een Enphase
+IQ EV Charger krijgt maximaal 8 A, of maximaal 16 A zodra de prijs meer dan 25%
+onder het gemiddelde ligt. De hoofdschakelaar en autolimiet blijven gelden.
 
 Zonder bruikbare prijzen plant hij één aaneengesloten blok dat eindigt bij vertrek.
 Drie uur laden voor 06:15 begint dan om 03:15, zonder extra prijsplanreserve.

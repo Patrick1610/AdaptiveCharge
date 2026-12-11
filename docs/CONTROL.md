@@ -246,14 +246,20 @@ publiceren. Een bestaande laadpaal neemt de instelling over zodra je de
 prijsconfiguratie opslaat.
 
 Met de hoofdschakelaar aan kan een aangesloten auto laden zodra de all-in prijs
-van het lopende kwartier strikt onder het gemiddelde ligt. AdaptiveCharge
-bedient daarvoor de laadpaal. De autolimiet en het ingestelde bereikdoel blijven
-gelijk. Een actieve vertrekopdracht heeft voorrang. Deze optie neemt in rust de
-plaats in van het afzonderlijke Green-prijsfilter.
+van het lopende kwartier strikt onder het gemiddelde ligt. De Enphase IQ EV
+Charger krijgt een laadstroom van maximaal 8 A, of maximaal 16 A zodra de prijs
+meer dan 25% onder het gemiddelde ligt. AdaptiveCharge trekt hiervoor 25% van de
+absolute waarde van het gemiddelde af, ook bij een negatief gemiddelde. De paal
+moet de laadstroom via de Enphase-integratie kunnen regelen. De geldige instelling
+en grenzen van de paal begrenzen de gekozen stroom. De autolimiet en het ingestelde
+bereikdoel blijven gelijk. Een actieve vertrekopdracht heeft voorrang. Deze optie
+neemt in rust de plaats in van het afzonderlijke Green-prijsfilter.
 
 Bij een duurder kwartier of ontbrekend actueel tarief stopt AdaptiveCharge
-het laden dat het zelf heeft gestart en geeft het de paal terug aan de vorige
-modus. Enphase kan vervolgens zelf laden in Slim of Green. Na **Stop** blijft
+zijn eigen lading en houdt de paal op dezelfde aansluiting uit om hervatten door
+Slim of Green te voorkomen. Bij nieuwe goedkope kwartieren kan het laden daarna
+vanzelf hervatten. Bij een verandering van laadstroom wacht AdaptiveCharge op
+stilstand vóór het een nieuwe start met die stroom vraagt. Na **Stop** blijft
 automatisch bijladen uit tot de volgende aansluiting of een eigen Start. Ook
 een tussentijdse overname van de paal beëindigt automatisch bijladen.
 Na Stop blijft het laadpunt uit op dezelfde aansluiting. De vorige modus wordt
@@ -265,7 +271,8 @@ De bestaande maximale duur voor Handmatig geldt ook bij automatisch bijladen.
 Als Home Assistant uitvalt, blijft de auto zijn eigen limiet bewaken. De software
 kan dan pas bij herstel opnieuw op de kwartierprijs reageren.
 De laadpaalsensor toont de actuele prijs en het gemiddelde onder
-`rolling_price_policy`. De laadstatus wordt apart op werkelijk vermogen gebaseerd.
+`rolling_price_policy`, samen met de 16 A-grens en de prijsafhankelijke stroomvraag.
+De laadstatus wordt op werkelijk vermogen gebaseerd.
 
 Bij ingeschakeld laadpaalherstel blokkeert oude voertuigdata het afmaken van een
 bewaard energiebudget niet. Een apart ingestelde EVSE-vermogensbron kan ontbrekend
