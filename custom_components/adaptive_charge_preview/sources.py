@@ -83,7 +83,7 @@ def tessie_capture(hass: HomeAssistant, source: State) -> float | None:
     data = coordinator.data
     description = getattr(entity, "entity_description", None)
     key = getattr(description, "data_key", None) or getattr(description, "key", None)
-    if not isinstance(data, dict) or key not in {"charge_state_usable_battery_level", "charge_state_battery_level", "charge_state_energy_remaining", "charge_state_est_battery_range", "charge_state_battery_range", "charge_state_ideal_battery_range"}:
+    if not isinstance(data, dict) or key not in {"charge_state_charge_limit_soc", "charge_state_usable_battery_level", "charge_state_battery_level", "charge_state_energy_remaining", "charge_state_est_battery_range", "charge_state_battery_range", "charge_state_ideal_battery_range"}:
         return None
     value, published = finite(data.get(key)), finite(source.state)
     if value is None or published is None:

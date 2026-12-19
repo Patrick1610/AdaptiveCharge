@@ -214,7 +214,7 @@ def demand(config: VehicleConfig, snapshot: VehicleSnapshot, target: float, now:
     requested_soc = ceil(100 * target / full_range)
     if requested_soc > 100:
         requested_soc = 100
-    # The observed vehicle limit is read-only.
+    # Planning always uses readback, even after an authorised increase.
     effective_soc = float(min(requested_soc, limit))
     limited = 100 * target / full_range > effective_soc + EPSILON_PP
     per_pp = energy / soc * (1 + config.margin)

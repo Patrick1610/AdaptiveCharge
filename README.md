@@ -19,10 +19,23 @@ maximaal 16 A. Bij een gemiddelde van 40 ct/kWh begint automatisch bijladen
 onder 36 ct/kWh en geldt vol vermogen onder 28 ct/kWh. Een actieve opdracht
 heeft voorrang. De hoofdschakelaar en autolimiet blijven gelden.
 
-**Boven 80%** vraagt Start een extra bevestiging. Druk binnen twee minuten bij
-dezelfde auto op **Bevestig boven 80%**. Controleer zelf de limiet in de auto.
-AdaptiveCharge leest de autolimiet en wijzigt die nooit. Ook bij een verhoogd
-doel tijdens het laden is Start plus bevestiging nodig als het meer dan 80% vraagt.
+**Limiet verhogen** staat per auto standaard uit. Een bestaand maximum van
+85% telt ook als je dit vóór Start in de auto hebt ingesteld. Vraagt je doel
+90%, dan plant AdaptiveCharge tot 85%. Zet **Limiet verhogen** aan en druk op
+**Start** om één keer 90% aan te vragen. De planning volgt de terugmelding van
+de auto. Een hogere limiet blijft staan. Ook onder 80% werkt dit zo.
+
+De schakelaar verschijnt bij een instelbare autolimiet en gaat na Start
+weer uit. Bij een gewijzigd doel kun je hem opnieuw aanzetten en Start geven.
+Goedkoop laden zonder opdracht, een herstart en een aanpassing van het bereik
+geven op zichzelf geen toestemming. Een reset in de auto blijft gelden.
+
+**Stopcontrole** gebruikt het gemeten laadvermogen. Blijft de auto na een
+stop via de paal laden, dan probeert AdaptiveCharge bij een eigen opdracht
+eerst de Enphase-stopactie en zo nodig de laadschakelaar van de aangesloten
+auto. Die laatste stap is beschikbaar bij **Actueel resterend bereik** met
+een gekoppelde laadschakelaar van de auto. Home Assistant meldt iedere
+stoppoging via de auto.
 
 Zonder bruikbare prijzen plant hij één aaneengesloten blok om het doel vóór vertrek te halen.
 Drie uur laden voor 06:15 begint dan om 03:15, zonder extra prijsplanreserve.
@@ -59,8 +72,8 @@ dezelfde aansluiting uit. De maximale Manual-laadtijd geldt per opdracht.
 
 Voeg `Patrick1610/AdaptiveCharge` zo nodig toe als custom repository van het type
 **Integration**. Zet bij die repository **Show beta versions** aan, open opnieuw
-downloaden en kies expliciet `v5.3.0b4`. Met beta's ingeschakeld biedt HA Marketplace ook
-latere beta's aan; gebruik geen onbedoelde automatische upgrade.
+downloaden en kies de gewenste gepubliceerde beta. Controleer het versienummer
+voordat je de update installeert.
 Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie
 voor de laadpaal en afzonderlijke voertuigen als subconfiguraties.
@@ -152,7 +165,7 @@ Een berekende waarde krijgt geen verzonnen voertuigmeettijd.
 
 De keuze verandert geen bestaande voertuigconfiguratie automatisch. Laden starten
 via de auto blijft optioneel bij actueel resterend bereik. De laadpaalbediening
-blijft Enphase. De eerdere toestemming voor tijdelijke limietverhoging is vervallen.
+blijft Enphase. Toestemmingen uit oudere versies vervallen.
 
 ## Ontwikkelen
 

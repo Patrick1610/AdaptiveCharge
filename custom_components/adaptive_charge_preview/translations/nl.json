@@ -237,7 +237,8 @@
             "battery_entity": "Gebruik de beschikbare energie bij de huidige acculading. De totale accucapaciteit is een andere grootheid.",
             "soh_entity": "Alleen de volbereikmethode gebruikt deze correctie. Bij resterend bereik wordt SOH niet nogmaals toegepast. Zonder SOH-bron gebruikt de volbereikmethode 100%.",
             "measurement_time_entity": "Het meetmoment in de auto. Het moment waarop HA de gegevens ontvangt is geen vervanging. Vertraagde gegevens wissen een bestaand begrensd energiebudget niet.",
-            "vehicle_charge_switch_entity": "Optioneel en uitsluitend bij actueel resterend bereik. De bediening moet daadwerkelijk laden via deze auto starten en stoppen.",
+            "limit_entity": "Een sensor is alleen leesbaar. Met een instelbare limiet van dezelfde auto kun je vóór Start kiezen voor Limiet verhogen.",
+            "vehicle_charge_switch_entity": "Bij actueel resterend bereik kan AdaptiveCharge via deze schakelaar starten en zo nodig stoppen als de laadpaal blijft laden. Kies de laadschakelaar van dezelfde auto als de kabelsensor en accustand.",
             "planning_power_kw": "Laat 0 staan om het normale of veilige vermogen van de laadpaal te volgen. Een positieve waarde begrenst alleen het rekenvermogen."
           }
         },
@@ -269,7 +270,8 @@
             "battery_entity": "Gebruik de beschikbare energie bij de huidige acculading. De totale accucapaciteit is een andere grootheid.",
             "soh_entity": "Alleen de volbereikmethode gebruikt deze correctie. Bij resterend bereik wordt SOH niet nogmaals toegepast. Zonder SOH-bron gebruikt de volbereikmethode 100%.",
             "measurement_time_entity": "Het meetmoment in de auto. Het moment waarop HA de gegevens ontvangt is geen vervanging. Vertraagde gegevens wissen een bestaand begrensd energiebudget niet.",
-            "vehicle_charge_switch_entity": "Optioneel en uitsluitend bij actueel resterend bereik. De bediening moet daadwerkelijk laden via deze auto starten en stoppen.",
+            "limit_entity": "Een sensor is alleen leesbaar. Met een instelbare limiet van dezelfde auto kun je vóór Start kiezen voor Limiet verhogen.",
+            "vehicle_charge_switch_entity": "Bij actueel resterend bereik kan AdaptiveCharge via deze schakelaar starten en zo nodig stoppen als de laadpaal blijft laden. Kies de laadschakelaar van dezelfde auto als de kabelsensor en accustand.",
             "planning_power_kw": "Laat 0 staan om het normale of veilige vermogen van de laadpaal te volgen. Een positieve waarde begrenst alleen het rekenvermogen."
           }
         }
@@ -290,7 +292,6 @@
         "name": "Laadregeling",
         "state": {
           "idle": "Geen actieve opdracht",
-          "waiting_confirmation": "Wacht op bevestiging boven 80%",
           "waiting_data": "Wacht op gegevens",
           "watching": "Doelbewaking",
           "charging": "Bijladen waargenomen",
@@ -331,14 +332,14 @@
       }
     },
     "switch": {
+      "raise_limit": {
+        "name": "Limiet verhogen"
+      },
       "control_master": {
         "name": "Control master"
       }
     },
     "button": {
-      "confirm_above_80": {
-        "name": "Bevestig boven 80%"
-      },
       "start": {
         "name": "Start"
       },

@@ -28,7 +28,7 @@ class PreviewSensor(PreviewEntity, SensorEntity):
     def __init__(self, coordinator: PreviewCoordinator, vehicle_id: str | None = None) -> None:
         super().__init__(coordinator, "preview", vehicle_id)
         self._attr_device_class = SensorDeviceClass.ENUM
-        self._attr_options = ["idle", "waiting_data", "waiting_confirmation", "watching", "charging", "paused", "scheduled", "would_boost", "verifying", "within_tolerance", "blocked", "fault", "cancelled", "disconnected"] if vehicle_id else ["read_only", "control_enabled", "stopping"]
+        self._attr_options = ["idle", "waiting_data", "watching", "charging", "paused", "scheduled", "would_boost", "verifying", "within_tolerance", "blocked", "fault", "cancelled", "disconnected"] if vehicle_id else ["read_only", "control_enabled", "stopping"]
 
     @property
     def native_value(self) -> str | None:

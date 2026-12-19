@@ -20,7 +20,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import AI_OPTIMISATION, DEFAULT_ROLLING_REDUCED_AMPS, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
-from .const import (CONFIRM_SOC_ABOVE, CONFIRM_WINDOW_SECONDS, MISSING_PRICE_RECHECK_SECONDS, RATE_MIN_SAMPLES,
+from .const import (MISSING_PRICE_RECHECK_SECONDS, RATE_MIN_SAMPLES,
                     RATE_SAMPLE_INTERVAL, RATE_SETTLE_SECONDS, RATE_WINDOW)
 from .core.models import Tariff, VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
 from .core.planner import plan
@@ -56,7 +56,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._connection_gaps: list[float] = []
         self._uncertain_unplug_at: float | None = None
         self.reference_times: dict[str,float] = {}
-        self._confirmation: dict[str, Any] | None = None
+        self._raise_once: tuple[str, str, str, float, float] | None = None
         self._rates: dict[str, dict[str, Any]] = {}
         self._delivery_low: dict[str,dict[str,Any]] = {}
         self._price_history: dict[int, float] = {}
@@ -203,9 +203,11 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._connection_gaps.append((new or old).last_updated.timestamp())
         online = not self.entry.data.get("charger_connectivity_entity") or self._gateway_online is not False and gateway and gateway.state == "on"
         source = _event.data.get("entity_id")
+        if self._raise_once and not self.limit_armed(self._raise_once[0]):
+            self.disarm_limit()
         if source == self.entry.data.get("plug_entity") and old and new:
             if old.state != new.state:
-                self._confirmation = None
+                self.disarm_limit()
             if new.state == "on":
                 self._uncertain_unplug_at = None
             elif new.state == "off" and old.state == "on" and online:
@@ -222,6 +224,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     reason = "vehicle_departed"
                 else:
                     continue
+                self.disarm_limit(vehicle_id)
                 self._attachment_ends.append((capture_at(new) or new.last_changed.timestamp(), vehicle_id, reason))
         self.hass.async_create_task(self.async_request_refresh(), name="adaptive_charge_preview refresh")
 
@@ -377,7 +380,6 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.control.drain_events()
             result = await self._observe()
             await self.control.step(result, dt_util.utcnow().timestamp())
-            await self.control.sync_confirmation_notice(result)
             result.update(control_enabled=self.control.enabled, read_only=not self.control.enabled and not self.control.owned_manual and not self.control.has_limits and not self.control.green_hold and not self.control.pending and not self.control.ai_stop_latched and not self.control.price_charge, control_status=self.control.status, control_fault=self.control.fault, control_pending=deepcopy(self.control.pending), limit_audit=deepcopy(self.control.limit_audit),economic_pause=deepcopy(self.control.green_hold),economic_pause_audit=deepcopy(self.control.pause_audit),idle_green_blocked=self.control.idle_blocked,command_generation=self.generation,integration_version=VERSION,
                           unmetered_exposure_upper_kwh=(self.control.grant or {}).get("unmetered_exposure_kwh",0),
                           owned_manual=self.control.owned_manual,limit_cleanup_pending=self.control.has_limits,
@@ -439,7 +441,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_set_control_enabled(self, enabled: bool) -> None:
         """Persist the master; enabling alone cannot adopt a preview request."""
-        self._confirmation = None
+        self.disarm_limit()
         if not enabled:
             self.control._stop_requested = True
         async with self._lock:
@@ -450,7 +452,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_control_stop(self, vehicle_id: str, reason: str = "explicit_stop") -> None:
         """Revoke resume rights before requesting any negative hardware action."""
-        self._confirmation = None
+        self.disarm_limit()
         owned_grant = self.control.grant if self.control.owns(vehicle_id, terminal=True) else None
         if owned_grant is not None:
             self.control._stop_requested = True
@@ -577,7 +579,9 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             snapshot = vehicle_snapshot(self.hass, profile, shared)
             row: dict[str, Any] = {
                 "vehicle_id": vehicle_id, "name": profile["name"],
-                "maximum_soc":profile.get("maximum_soc",100),
+                "maximum_soc": profile.get("maximum_soc", 100),  # Legacy night-probe telemetry only.
+                "vehicle_stop_attempt": (deepcopy(self.control.grant.get("vehicle_stop_attempt"))
+                                         if self.control.grant and self.control.owns(vehicle_id, terminal=True) else None),
                 "observations": asdict(snapshot), "control_enabled": False,
                 "eligible_for_boost": False, "would_control_mode": idle_mode,
                 "plan_provisional": True, "plan": None,
@@ -729,28 +733,44 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if remaining is not None:
                         prediction = self._plan(now,request.departure,remaining,0,rows,planning_power,request,export_known)
                         row.update(phase=request.phase, reason=request.reason, target_km=request.target_km, departure=request.departure, plan=prediction.as_dict(), eligible_for_boost=request.phase == "scheduled", would_control_mode=prediction.mode if request.phase == "scheduled" else idle_mode, session=request.as_dict())
-            if self.control.grant and self.control.owns(vehicle_id):
-                grant = self.control.grant
-                # A helper edit, a changed range or delayed data must not silently
-                # turn an ordinary Start into authority to charge above 80%.
-                required = (row.get("demand") or {}).get("requested_soc")
-                if grant.get("confirmed_target_km") != request.target_km:
-                    grant.pop("confirmed_target_km", None)
-                if required is not None:
-                    grant["above_80"] = required > CONFIRM_SOC_ABOVE
-                if grant.get("above_80") and not grant.get("confirmed_target_km"):
-                    row.update(confirmation_required=True, phase="waiting_confirmation",
-                               reason="confirm_above_80", eligible_for_boost=False, would_control_mode="Stop")
-                    row["warnings"].append("confirm_above_80")
             result["vehicles"][vehicle_id] = row
         result["active_vehicle"] = next((s.vehicle_id for s in self.sessions.values() if not s.terminal), None)
         await self._save()
         return result
 
+    def _limit_key(self, vehicle_id: str) -> tuple[str, str, str, float, float] | None:
+        profile = self.profiles.get(vehicle_id, {})
+        plug = state(self.hass, self.entry.data.get("plug_entity"))
+        cable = state(self.hass, profile.get("cable_entity"))
+        connection = self.control._connection_id()
+        if (plug and plug.state == "on" and cable and cable.state == "on" and connection
+                and not self.other_vehicle_connected(vehicle_id)):
+            return (vehicle_id, connection, profile.get("limit_entity", ""),
+                    plug.last_changed.timestamp(), cable.last_changed.timestamp())
+        return None
+
+    def limit_armed(self, vehicle_id: str) -> bool:
+        return bool(self._raise_once and self._raise_once == self._limit_key(vehicle_id))
+
+    def arm_limit(self, vehicle_id: str) -> None:
+        """Permission never outlives this plug, a Stop or a master change."""
+        key = self._limit_key(vehicle_id)
+        if not key or not self.control.enabled or self._lock.locked():
+            raise ValueError("Sluit de auto aan en wacht tot AdaptiveCharge klaar is.")
+        if not self.control.vehicle_actuator(vehicle_id, "limit_entity", "number"):
+            raise ValueError("Kies een instelbare laadlimiet van dezelfde auto.")
+        self._raise_once = key
+        self.async_update_listeners()
+
+    def disarm_limit(self, vehicle_id: str | None = None) -> None:
+        if self._raise_once and (vehicle_id is None or self._raise_once[0] == vehicle_id):
+            self._raise_once = None
+            self.async_update_listeners()
+
     async def async_preview_action(self, action: str, vehicle_id: str, data: dict[str, Any]) -> None:
         """Change own commands; the optional executor alone can actuate afterward."""
         if action == "stop":
-            self._confirmation = None
+            self.disarm_limit()
         if action == "stop" and self.control.owns(vehicle_id, terminal=True):
             await self.async_control_stop(vehicle_id)
             return
@@ -758,13 +778,6 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.control.interrupt_idle_start(stop=True)
         async with self._lock:
             await self.control.drain_events()
-            confirmation = self._confirmation if action == "confirm_above_80" else None
-            if action != "confirm_above_80":
-                self._confirmation = None
-            if action == "confirm_above_80":
-                if not confirmation or confirmation["vehicle"] != vehicle_id:
-                    raise ValueError("Geef eerst Start voor deze auto en bevestig daarna binnen twee minuten.")
-                data, action = confirmation["data"], "start"
             if action not in {"start", "stop", "set_target", "follow_helpers"}:
                 raise ValueError("Unknown preview action")
             if vehicle_id not in self.profiles:
@@ -805,26 +818,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if snapshot.connected is not True and not (self.control.enabled and snapshot.shared_connected is True and snapshot.connection_id):
                     raise ValueError("Preview start requires selected vehicle connection")
                 target, departure = self.target(profile), self.departure(profile)
-                required = None
-                if authority_snapshot is not None:
-                    try:
-                        required = demand(self._config(vehicle_id, profile), snapshot, target, now).requested_soc
-                    except ValueError:
-                        pass  # The first usable calculation is also gated in _observe.
-                plug = state(self.hass, shared.get("plug_entity"))
-                intent = (vehicle_id, self.generation, snapshot.connection_id, plug.last_changed if plug else None,
-                          target, departure, required is not None and required > CONFIRM_SOC_ABOVE,
-                          self.control._stop_requested)
-                if confirmation:
-                    valid = confirmation is self._confirmation
-                    self._confirmation = None
-                    if (confirmation["intent"] != intent or not 0 <= now - confirmation["at"] <= CONFIRM_WINDOW_SECONDS
-                            or not self.control.enabled or not valid):
-                        raise ValueError("Opdracht gewijzigd of bevestiging verlopen. Geef opnieuw Start.")
-                elif required is not None and required > CONFIRM_SOC_ABOVE:
-                    self._confirmation = {"intent": intent, "vehicle": vehicle_id, "at": now, "data": dict(data)}
-                    raise ValueError(f"{target:g} km vraagt {required:g}%. Druk binnen twee minuten op "
-                                     "‘Bevestig boven 80%’ bij deze auto. De autolimiet blijft ongewijzigd.")
+                arm = self._raise_once if self.limit_armed(vehicle_id) else None
+                original = state(self.hass, profile.get("limit_entity"))
                 self.generation += 1
                 existing = self.sessions.get(vehicle_id)
                 if existing and not existing.terminal and (snapshot.connection_id is None or existing.connection_id == snapshot.connection_id or cable_identity):
@@ -858,12 +853,14 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.values[vehicle_id] = overrides
             if action == "start":
                 self.control.assign_authority(vehicle_id, authority_snapshot)
-                if confirmation and authority_snapshot is not None:
-                    self.control.grant["confirmed_target_km"] = target
-                    self.control.grant["above_80"] = True
                 if authority_snapshot is not None and self.entry.data.get("enphase_profile") == AI_OPTIMISATION:
                     self._seed_ai_budget(vehicle_id, authority_snapshot)
             await self._save(immediate=True)
+            if action == "start":
+                authorised = arm and self._raise_once is arm and self.limit_armed(vehicle_id)
+                self.disarm_limit()
+                if authorised and authority_snapshot is not None:
+                    await self.control.raise_for_start(vehicle_id, target, original)
         await self.async_request_refresh()
 
     def _seed_ai_budget(self, vehicle_id: str, snapshot: VehicleSnapshot) -> None:

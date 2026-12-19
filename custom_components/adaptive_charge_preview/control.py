@@ -21,8 +21,8 @@ from homeassistant.helpers.event import async_track_point_in_utc_time, async_tra
 from homeassistant.helpers import entity_registry as er, device_registry as dr, area_registry as ar
 from homeassistant.util import dt as dt_util
 
-from .const import SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
-from .core.models import finite, timestamp
+from .const import MAX_COHERENCE_SPREAD, SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
+from .core.models import demand, finite, timestamp
 from .core.planner import deadline_fallback
 from .const import AI_OPTIMISATION, DOMAIN, MAX_CHARGER_POWER_KW, MAX_CLOCK_SKEW, SELF_CONSUMPTION
 from .sources import charger_settings, connection_identity, meter_kwh, physical_power, price_feed_live, state, uses_plug_identity, vehicle_snapshot
@@ -77,7 +77,6 @@ class ChargerControl:
         self._notified_status: str | None = None
         self._events: list[dict[str, Any]] = []
         self._external_mode = False
-        self._confirmation_notice: tuple[str, int, float] | None = None
         self._cleanup_required = False
         self._interlock_fault: str | None = None
         self.limit_audit: dict[str, Any] | None = None
@@ -145,11 +144,6 @@ class ChargerControl:
                                   or any(type(grant.get(k, False)) is not bool for k in ("ai_stop_latched", "ai_stop_confirmed", "ai_detached", "manual_mode_owned"))):
             self.fault = "invalid_stored_control_authority"
             return
-        if grant is not None and (type(grant.get("above_80", False)) is not bool
-                or "confirmed_target_km" in grant and (not number(grant["confirmed_target_km"])
-                                                       or not 0 < grant["confirmed_target_km"] <= 2000)):
-            self.fault = "invalid_stored_control_authority"
-            return
         if grant is not None and "unplug_restore" in grant:
             cleanup = grant["unplug_restore"]
             latest = dt_util.utcnow().timestamp() + MAX_CLOCK_SKEW
@@ -173,8 +167,9 @@ class ChargerControl:
         if pending is not None and (not isinstance(pending, dict) or pending.get("kind") not in {"manual", "stop", "green", "smart"} or not number(pending.get("sent")) or pending["sent"] <= 0 or "mode_ack_at" in pending and not number(pending["mode_ack_at"]) or type(pending.get("attempts", 1)) is not int or not 1 <= pending.get("attempts", 1) <= 3 or not number(pending.get("last_attempt", pending["sent"])) or type(pending.get("recovery", False)) is not bool or pending.get("recovery") and pending["kind"] != "manual"):
             self.fault = "invalid_stored_control_operation"
             return
-        if pending and "late_stop_generation" in pending and (
-                pending["kind"] != "stop" or not grant or type(pending["late_stop_generation"]) is not int):
+        if pending and any(key in pending and (
+                pending["kind"] != "stop" or not grant or type(pending[key]) is not int or pending[key] < 1)
+                for key in ("late_stop_generation", "stop_generation")):
             self.fault = "invalid_stored_control_operation"
             return
         if pending and pending["kind"] == "manual":
@@ -405,7 +400,7 @@ class ChargerControl:
             }
         )
         if price_override:
-            self.coordinator._confirmation = None
+            self.coordinator.disarm_limit()
             switch = state(self.hass, self.config.get("charger_switch_entity"))
             stopping = action in {("switch", "turn_off"), ("enphase_ev", "stop_charging")} or (
                 action == ("switch", "toggle") and switch and switch.state == "on"
@@ -435,7 +430,7 @@ class ChargerControl:
         off |= self._ai_grant and (data.get("domain"), data.get("service")) == ("enphase_ev", "stop_charging")
         kind = None
         if off and any(self._targets(service_data, e) for e in switches) and event.context.user_id:
-            self.coordinator._confirmation = None
+            self.coordinator.disarm_limit()
             self._stop_requested = True  # Immediate interrupt before any await.
             kind = "stop"
         elif (self._ai_grant and charger_target and event.context.user_id
@@ -844,6 +839,75 @@ class ChargerControl:
             return False
         return deadline_fallback(now, request.departure, max(0, remaining), power, started=self.unpriced_started(request)).mode == "Manual"
 
+    def vehicle_actuator(self, vehicle_id: str, key: str, domain: str) -> State | None:
+        """Only address a configured control on the car reporting its cable."""
+        profile = self.coordinator.profiles.get(vehicle_id, {})
+        registry = self.hass.data.get(er.DATA_REGISTRY)
+        entity_id = profile.get(key)
+        cable = profile.get("cable_entity")
+        if not registry or not entity_id or not cable or cable == self.config.get("plug_entity"):
+            return None
+        writer, sensor = registry.async_get(entity_id), registry.async_get(cable)
+        if (not writer or writer.domain != domain or not writer.device_id or not sensor
+                or writer.device_id != sensor.device_id or entity_id == self.config.get("charger_switch_entity")):
+            return None
+        if writer.platform == "tessie" and writer.translation_key != {
+            "limit_entity": "charge_state_charge_limit_soc",
+            "vehicle_charge_switch_entity": "charge_state_charging_state",
+        }.get(key):
+            return None
+        soc_id = profile.get("soc_entity")
+        soc = registry.async_get(soc_id) if soc_id else None
+        if not soc or soc.device_id != writer.device_id:
+            return None
+        return state(self.hass, entity_id)
+
+    def _attached_vehicle(self, vehicle_id: str, now: float) -> bool:
+        if (vehicle_id not in self.coordinator.profiles or not self._same_attachment()
+                or self.interlock() or self._external_mode or self.foreign_reason()
+                or self.coordinator.other_vehicle_connected(vehicle_id)):
+            return False
+        car = vehicle_snapshot(self.hass, self.coordinator.profile(vehicle_id), self.config)
+        return bool(car.connected is True and car.shared_connected is True and car.home is not False
+                    and car.soc.fresh(now) and car.soc.unit == "%" and finite(car.soc.value) is not None
+                    and 0 <= car.soc.value <= 100)
+
+    async def raise_for_start(self, vehicle_id: str, target: float, original: State | None) -> None:
+        """One opt-in, consumed before dispatch. Plan from readback only, never restore."""
+        now = dt_util.utcnow().timestamp()
+        source = self.vehicle_actuator(vehicle_id, "limit_entity", "number")
+        if (not self.enabled or self._stop_requested or not self.owns(vehicle_id) or self.ai_stop_latched
+                or self.pending or self.price_charge or self.green_hold or self.fault
+                or not source or not original or source.entity_id != original.entity_id
+                or source.last_updated != original.last_updated
+                or not self._attached_vehicle(vehicle_id, now)):
+            await self._notify_fault("limit_raise_skipped")
+            return
+        profile = self.coordinator.profile(vehicle_id)
+        snapshot = vehicle_snapshot(self.hass, profile, self.config)
+        try:
+            if target != self.coordinator.target(profile):
+                raise ValueError("Target changed during Start")
+            need = demand(self.coordinator._config(vehicle_id, profile), snapshot, target, now)
+        except ValueError:
+            await self._notify_fault("limit_raise_skipped")
+            return
+        requested = need.requested_soc
+        if requested <= snapshot.limit_soc.value or snapshot.soc.value >= requested:
+            return
+        low, high, step = (finite(source.attributes.get(key)) for key in ("min", "max", "step"))
+        if (not need.source_fresh or not snapshot.limit_soc.fresh(now)
+                or abs(snapshot.limit_soc.measured_at - snapshot.soc.measured_at) > MAX_COHERENCE_SPREAD
+                or low is None or high is None or not low <= requested <= high
+                or step is None or step < 1e-6 or abs((requested - low) / step - round((requested - low) / step)) > 1e-6
+                or not self.hass.services.has_service("number", "set_value")):
+            await self._notify_fault("limit_raise_skipped")
+            return
+        try:
+            await self._dispatch("number", "set_value", source.entity_id, value=requested)
+        except (Invalid, ValueError, TimeoutError, HomeAssistantError):
+            await self._notify_fault("limit_raise_unconfirmed")
+
     async def _dispatch(self, domain: str, service: str, entity_id: str, *, price_charge: bool = False, **values: Any) -> None:
         if price_charge:
             cfg = self.config
@@ -925,7 +989,13 @@ class ChargerControl:
                 raise DispatchRefused("fallback_window_not_due")
         try:
             await self._dispatch(domain, service, entity_id, **values)
-        except TimeoutError:
+        except (TimeoutError, Invalid, HomeAssistantError) as exc:
+            if (self.pending and self.pending["kind"] == "stop" and (domain, service) == ("switch", "turn_off")
+                    and entity_id == cfg.get("charger_switch_entity")):
+                _LOGGER.warning("Charger stop not acknowledged, awaiting independent power feedback")
+                return
+            if not isinstance(exc, TimeoutError):
+                raise
             # A cloud timeout is not proof that the charger rejected the write.
             # Its already durable intent must await feedback, never be resent.
             mode_intent = domain == "select" and self.pending and (
@@ -938,6 +1008,8 @@ class ChargerControl:
 
     async def _begin(self, kind: str, now: float, *, recovery: bool = False) -> None:
         self.pending = {"kind": kind, "sent": now, "attempts": 1, "last_attempt": now}
+        if kind == "stop" and self.grant:
+            self.pending.update(stop_generation=self.grant["generation"], stop_route="charger_switch")
         self._start_restored_at = 0.0
         if recovery and kind == "manual":
             self.pending["recovery"] = True
@@ -960,7 +1032,7 @@ class ChargerControl:
         if self.pending["kind"] == "stop":
             switch = state(self.hass, cfg["charger_switch_entity"])
             power = physical_power(self.hass, cfg, now)
-            if not (switch and switch.state == "off" and power["fresh"] and not power["positive"] and power["received_at"] >= sent - 2):
+            if not (switch and switch.state == "off" and self._stop_power_confirmed(power)):
                 self.status = "waiting_physical_stop"
                 await self._retry_negative("switch", "turn_off", cfg["charger_switch_entity"], now)
                 return
@@ -987,6 +1059,18 @@ class ChargerControl:
             self._cleanup_required = False
         self.status = status
         await self.coordinator._save(immediate=True)
+
+    def _stop_power_confirmed(self, power: dict[str, Any]) -> bool:
+        """A low pre-command sample cannot prove an actuator stopped the car."""
+        # Green may use the configured EVSE fallback for ordinary stops only.
+        pending = self.pending
+        if not pending or pending["kind"] != "stop":
+            return False
+        ordinary_green = (not self._ai_grant and pending.get("attempts", 1) == 1
+                          and pending.get("stop_route", "charger_switch") == "charger_switch"
+                          and "late_stop_generation" not in pending and self.fault != "actuator_feedback_timeout")
+        return bool(power["fresh"] and not power["positive"] and (power["independent"] or ordinary_green)
+                    and power["received_at"] >= pending.get("last_attempt", pending["sent"]))
 
     async def _yield_ai(self, now: float, *, smart: bool) -> None:
         """Pause an owned block, or enforce an attachment-bound Stop in Slim."""
@@ -1029,7 +1113,7 @@ class ChargerControl:
             await self._call("switch", "turn_off", cfg["charger_switch_entity"])
             self.status = "waiting_physical_stop"
             return
-        if not (idle and power["received_at"] >= self.pending["sent"] - 2):
+        if not (idle and self._stop_power_confirmed(power)):
             self.status = "waiting_physical_stop"
             await self._retry_negative("switch", "turn_off", cfg["charger_switch_entity"], now)
             return
@@ -1054,8 +1138,7 @@ class ChargerControl:
         power = physical_power(self.hass, cfg, now)
         switch = state(self.hass, cfg.get("charger_switch_entity"))
         charging = state(self.hass, self.config.get("charging_entity"))
-        return bool(switch and switch.state == "off" and power["fresh"] and power["independent"]
-                    and not power["positive"] and power["received_at"] >= self.pending["sent"]
+        return bool(switch and switch.state == "off" and self._stop_power_confirmed(power)
                     and (not self.config.get("charging_entity") or charging and charging.state == "off"))
 
     async def _reconcile_completed_cleanup(self, now: float) -> None:
@@ -1076,59 +1159,87 @@ class ChargerControl:
             await self.coordinator._save(immediate=True)
             _LOGGER.info("Retired completed cleanup for generation %s using fresh idle power from %s (fallback=%s); fault and request preserved", self.grant["generation"], power["entity_id"], power["fallback_used"])
 
-    async def _retry_negative(self, domain: str, service: str, entity_id: str, now: float, **values: Any) -> None:
-        """Only owned stop/Green can retry, at most three times, 30s apart."""
-        source = state(self.hass, entity_id)
-        if source is None or source.state in {"unknown", "unavailable"} or not self.hass.services.has_service(domain, service):
-            self.status = "waiting_actuator_source"
-            return  # A source reload is not a dispatched hardware attempt.
-        if not self.pending or self.pending.get("attempts", 1) >= 3 or now - self.pending.get("last_attempt", self.pending["sent"]) < 30:
-            return
-        self.pending["attempts"] = self.pending.get("attempts", 1) + 1
-        self.pending["last_attempt"] = now
-        await self.coordinator._save(immediate=True)
-        await self._call(domain, service, entity_id, **values)
+    def _stop_route(self, attempt: int, after: float, now: float) -> tuple[str, str, str] | None:
+        """Escalate only if an independent meter still sees this load after the last stop."""
+        if (not self.pending or self.pending["kind"] != "stop" or not self.grant
+                or self.pending.get("stop_generation") != self.grant["generation"]
+                or self._external_mode or self.foreign_reason() or not self._same_attachment()
+                or self.grant["binding"] != self._binding(self.grant["vehicle_id"])):
+            return None
+        vehicle_id = self.grant["vehicle_id"]
+        power = physical_power(self.hass, self.config, now)
+        if (not self.owns(vehicle_id, terminal=True) or not (self.owned_manual or self.ai_stop_latched)
+                or self.fault in OWNERSHIP_LOST or now - self.pending["sent"] > FEEDBACK_TIMEOUT
+                or not power["independent"] or not power["positive"] or not after < power["received_at"] <= now):
+            return None
+        if attempt == 2 and self.hass.services.has_service("enphase_ev", "stop_charging"):
+            charger = self._price_charger_entity("switch", "charging")
+            if charger and charger.entity_id == self.config.get("charger_switch_entity"):
+                return "enphase_ev", "stop_charging", charger.entity_id
+        request = self.coordinator.sessions[vehicle_id]
+        # Use the same switch eligibility as the existing vehicle start path.
+        if (attempt == 3 and self.enabled and self.grant["binding"]["vehicle"].get("kind") == "tesla"
+                and not request.identity_gap and request.connection_gap_since is None
+                and self._attached_vehicle(vehicle_id, now)):
+            switch = self.vehicle_actuator(vehicle_id, "vehicle_charge_switch_entity", "switch")
+            if switch and switch.state == "on" and self.hass.services.has_service("switch", "turn_off"):
+                return "switch", "turn_off", switch.entity_id
+        return None
 
-    async def sync_confirmation_notice(self, result: dict[str, Any]) -> None:
-        """Show one dedicated local notice after control, without delaying a physical stop."""
-        vehicle = result.get("active_vehicle")
-        row = result["vehicles"].get(vehicle, {})
-        request = self.coordinator.sessions.get(vehicle)
-        waiting = (self.enabled and request and self.owns(vehicle)
-                   and row.get("confirmation_required") and not self._stop_requested)
-        key = (vehicle, request.generation, request.target_km) if waiting else None
-        if key == self._confirmation_notice:
+    async def _retry_negative(self, domain: str, service: str, entity_id: str, now: float, **values: Any) -> None:
+        """Bound all stop paths together to three attempts, at least 30s apart."""
+        source = state(self.hass, entity_id)
+        available = source and source.state not in {"unknown", "unavailable"} and self.hass.services.has_service(domain, service)
+        if not available:
+            self.status = "waiting_actuator_source"
+        pending = self.pending
+        if not pending or pending.get("attempts", 1) >= 3:
             return
-        service = "create" if waiting else "dismiss"
-        if not self.hass.services.has_service("persistent_notification", service):
+        previous = pending.get("last_attempt", pending["sent"])
+        if now - previous < 30:
             return
-        data = {"notification_id": f"{DOMAIN}_{self.coordinator.entry.entry_id}_above_80"}
-        if waiting:
-            name = self.coordinator.profiles[vehicle]["name"]
-            data.update(title=f"AdaptiveCharge · {name} wacht op bevestiging",
-                        message=f"Het doel van {request.target_km:g} km vraagt meer dan 80%. "
-                        "Druk bij deze auto op Start en binnen twee minuten op ‘Bevestig boven 80%’. "
-                        "Controleer de laadlimiet zelf in de auto. AdaptiveCharge wijzigt die niet.")
-        try:
-            if waiting:
-                await self.hass.services.async_call("persistent_notification", "create", data, blocking=False)
-            else:
-                await self.hass.services.async_call("persistent_notification", "dismiss", data, blocking=False)
-            self._confirmation_notice = key
-        except HomeAssistantError:
-            _LOGGER.warning("Unable to update charging confirmation notice", exc_info=True)
+        attempt = pending.get("attempts", 1) + 1
+        route = self._stop_route(attempt, previous, now)
+        if not route and not available:
+            return
+        before = pending.copy()
+        pending.update(attempts=attempt, last_attempt=now)
+        if pending["kind"] == "stop":
+            pending["stop_route"] = "charger_switch" if not route else "vehicle" if attempt == 3 else "enphase_ev"
+        await self.coordinator._save(immediate=True)
+        if pending is not self.pending:
+            return
+        if route:
+            if route != self._stop_route(attempt, previous, dt_util.utcnow().timestamp()):
+                # No service received this intent. Reassess on the next observation.
+                pending.clear()
+                pending.update(before)
+                await self.coordinator._save(immediate=True)
+                return
+            try:
+                await self._dispatch(*route)
+            except (Invalid, TimeoutError, HomeAssistantError):
+                self.status = "owned_stop_unconfirmed"
+            if pending["stop_route"] == "vehicle":
+                self.grant["vehicle_stop_attempt"] = {"entity_id": route[2], "sent": now}
+                await self.coordinator._save(immediate=True)
+                await self._notify_fault("vehicle_stop_attempt")
+            return
+        await self._call(domain, service, entity_id, **values)
 
     async def _notify_fault(self, reason: str | None = None) -> None:
         """One local HA warning; never a silent unconfirmed physical stop."""
         slot = "_notified_fault" if reason is None else "_notified_status"
         reason = reason or self.fault
-        if reason is None or reason == getattr(self, slot):
+        if reason is None or (reason != "vehicle_stop_attempt" and reason == getattr(self, slot)):
             return
         setattr(self, slot, reason)
         if self.hass.services.has_service("persistent_notification", "create"):
             audit = self.limit_audit
             extra = (f" Laadlimiet {audit['entity_id']}: AdaptiveCharge schreef {audit['written']}%; oorspronkelijke instelling {audit['original']}%. Automatisch herstel is overgedragen; controleer deze voertuiglimiet zelf." if audit and audit.get("retired_reason") else "")
             message = {
+                "limit_raise_skipped": "De autolimiet is niet verhoogd. Controleer de voertuiggegevens en de ingestelde limiet. De gemelde limiet blijft gelden.",
+                "limit_raise_unconfirmed": "De verhoging is niet bevestigd. Controleer de limiet in de auto. AdaptiveCharge herhaalt de verhoging niet.",
                 "physical_start_unconfirmed": "AdaptiveCharge heeft geen laadvermogen kunnen bevestigen. De opdracht blijft bewaard. Controleer de auto en de laadpaal.",
                 "physical_start_still_unconfirmed": "De geplande laadbeurt levert nog geen bevestigd laadvermogen. Controleer de auto en de laadpaal.",
                 "start_not_dispatched": "AdaptiveCharge wacht op bruikbare terugmelding van de auto of laadpaal. De opdracht blijft bewaard.",
@@ -1140,11 +1251,19 @@ class ChargerControl:
                 "price_charge_restarted_after_confirmed_stop": "De paal is na een bevestigde stop opnieuw gaan laden buiten AdaptiveCharge. Controleer het laadpunt.",
                 "unplug_smart_unconfirmed": "Na loskoppelen kon AdaptiveCharge Slim niet bevestigen. Controleer de laadmodus vóór je opnieuw aansluit.",
             }.get(reason, "Geen automatische nieuwe laadstart. Controleer de besturingsstatus en het fysieke laadvermogen; een aangevraagde stop kan nog onbevestigd zijn.")
+            if reason in {"actuator_feedback_timeout", "owned_stop_unconfirmed"} and self.pending and self.pending["kind"] == "stop":
+                message = "Het stoppen is nog niet bevestigd. Controleer direct het laadvermogen en stop zo nodig in de auto."
+            notification_id = f"{DOMAIN}_{self.coordinator.entry.entry_id}"
+            if reason == "vehicle_stop_attempt":
+                notification_id += "_vehicle_stop"
+                entity_id = self.grant["vehicle_stop_attempt"]["entity_id"]
+                message = (f"De laadpaal bleef vermogen leveren. AdaptiveCharge heeft een stoppoging gedaan via {entity_id}. "
+                           "Controleer het laadvermogen en bij de volgende laadbeurt de laadschakelaar van de auto.")
             if reason == "explicit_stop_preserved":
                 message = f"De laadopdracht is gestopt. De eerder door AdaptiveCharge gepauzeerde laadschakelaar {self.config.get('charger_switch_entity')} blijft uit. Ook Green hervat pas als je de schakelaar weer aanzet of de auto opnieuw aansluit."
             if reason == "invalid_stored_green_pause":
                 message = "De bewaarde economische pauze is ongeldig. De laadschakelaar kan nog uit staan; besturing blijft uit tot je deze toestand controleert."
-            await self.hass.services.async_call("persistent_notification", "create", {"notification_id": f"{DOMAIN}_{self.coordinator.entry.entry_id}", "title": "AdaptiveCharge vraagt aandacht", "message": message + extra}, blocking=True)
+            await self.hass.services.async_call("persistent_notification", "create", {"notification_id": notification_id, "title": "AdaptiveCharge vraagt aandacht", "message": message + extra}, blocking=True)
 
     async def _start_switch(self, entity_id: str, stage: str, now: float, *, retry_after: float | None = None) -> None:
         """Store intent before dispatch, including a possibly received timeout."""
@@ -2347,7 +2466,7 @@ class ChargerControl:
                 reason = (row.get("plan") or {}).get("reason")
                 await self._manual(now, urgent=request.departure is None or reason in {"direct_request", "departure_urgency", "unpriced_deadline_fallback"})
             else:
-                smart = bool(not row.get("confirmation_required") and self._ai_grant and self.enabled and request and not request.terminal
+                smart = bool(self._ai_grant and self.enabled and request and not request.terminal
                              and not self._stop_requested and self._same_attachment())
                 await self._green(now, smart=smart)
                 if not self.owned_manual and (not self.enabled or request is None or request.terminal

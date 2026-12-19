@@ -49,7 +49,7 @@ De voertuigformulieren noemen de twee methoden **Actueel resterend bereik** en
 **Volbereik met SOH-correctie**. De selector vertaalt de bestaande opgeslagen
 waarden `tesla` en `id3`; er is geen profielmigratie of automatische bronwissel.
 Beide aanmaak- en wijzigingsformulieren leggen uit welke bereikbron, accu-energie
-en SOH bij de keuze horen. De voertuiglimiet is sinds 5.3.0b4 alleen leesbaar.
+en SOH bij de keuze horen. Een limietsensor is alleen leesbaar. Een instelbare voertuiglimiet kan vanaf 5.3.0b5 met toestemming omhoog.
 
 Het native-helpervoorbeeld staat in `examples/id3-remaining-range.yaml`.
 Op 19 november is de bestaande `sensor.id3_estimated_range` via de publieke
@@ -279,7 +279,7 @@ De laadpaalsensor toont de actuele prijs en het gemiddelde onder
 `rolling_price_policy`, samen met de 16 A-grens en de prijsafhankelijke stroomvraag.
 De laadstatus wordt op werkelijk vermogen gebaseerd.
 
-### Herstel, vermogen en bevestigen vanaf 5.3.0b4
+### Herstel, vermogen en limietbeheer in 5.3.0b5
 
 - Bij een vertraagde terugmelding van een geplande stop blijft de opdracht
   geldig. Alleen als dezelfde aansluiting en opdracht nog actief zijn, de
@@ -298,15 +298,33 @@ De laadstatus wordt op werkelijk vermogen gebaseerd.
   tussen metingen. De waarde kan het planningsvermogen alleen verlagen en
   geldt voor dit voertuig en deze opdracht. Na herstart begint de meting
   opnieuw. Beschikbare fasestromen van dezelfde HomeWizard zijn diagnostisch.
-- Boven 80% berekende doelstand vraagt Start om **Bevestig boven 80%** op
-  het voertuigapparaat in Home Assistant. Dit geldt ook bij een lagere autolimiet.
-  Bevestig binnen twee minuten. Een herhaalde Start volstaat niet. Doel,
-  auto, aansluiting en vertrek moeten gelijk blijven. Een verhoogd actief
-  doel dat bevestiging vereist toont `waiting_confirmation` en geeft één melding
-  in Home Assistant. Geef dan opnieuw
-  Start en bevestig. De bevestiging geldt alleen voor de opdracht en het
-  bevestigde doel. Automatische prijssturing behoudt de autolimiet.
-  Controleer en wijzig de limiet zo nodig zelf in de auto.
+- De autolimiet geldt ongeacht het moment van instellen. Het plandoel is de
+  laagste van de berekende doelstand en de gemelde autolimiet. Ook een limiet
+  boven 80% telt direct. Bij een latere verhoging kan dezelfde opdracht weer
+  laden voor het oorspronkelijke doel, met behoud van de gemeten energie.
+- **Limiet verhogen** vervangt de bevestigingsknop. Zet de schakelaar aan bij
+  de aangesloten auto en druk op **Start**. Bij actuele voertuiggegevens
+  vraagt AdaptiveCharge eenmaal de berekende doelstand aan als die hoger is
+  dan de limiet. Daarvoor moet de ingestelde limiet een instelbaar percentage
+  van hetzelfde voertuig zijn als de accustand en kabelsensor. De planning wacht op de
+  terugmelding voordat ze boven de oude grens rekent. AdaptiveCharge verlaagt
+  de limiet nooit en draait een latere reset niet terug.
+- De toestemming vervalt bij Start, Stop, loskoppelen, wisselen van
+  hoofdschakelaar of herstart. Een andere opdracht krijgt geen toestemming
+  mee. Goedkoop laden zonder opdracht wijzigt de voertuiglimiet nooit.
+- Bij een stop van een eigen opdracht gaat de laadpaalschakelaar uit. Meet de
+  onafhankelijke vermogenssensor daarna nog minstens 0,2 kW, dan volgt na
+  minimaal 30 seconden de Enphase-stopactie als die beschikbaar is. Na nog
+  eens minimaal 30 seconden en opnieuw gemeten vermogen kan de gekoppelde
+  laadschakelaar van dezelfde auto eenmaal uit bij **Actueel resterend bereik**.
+  De sensor bewaart die poging bij de opdracht als `vehicle_stop_attempt`.
+  Home Assistant geeft een melding met de gebruikte schakelaar.
+  Als een stap ontbreekt, probeert de regeling de laadpaalschakelaar opnieuw. Maximaal drie pogingen in totaal. Bij
+  onduidelijke voertuigidentiteit of verouderde accustand blijft de auto
+  buiten de noodstop. Zonder bevestiging volgt na twee minuten een melding.
+  Een expliciete Stop houdt de aansluiting uit. Na een doelstop in het
+  AI-profiel blijft de opdracht in bewaking en mag Slim weer overnemen
+  zodra de fysieke stop is bevestigd.
 
 Bij ingeschakeld laadpaalherstel blokkeert oude voertuigdata het afmaken van een
 bewaard energiebudget niet. Een apart ingestelde EVSE-vermogensbron kan ontbrekend
@@ -381,9 +399,11 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
   anders weigert de nieuwe uitvoerder overname. Hij schakelt de oude regeling niet
   zelf uit en overschrijft geen nieuwe externe opdracht.
 - Beide voertuigtypen gebruiken de gerapporteerde autolimiet als bovengrens.
-- De laadstatussensor is aanvullend: fysieke rust wordt bewezen door schakelaar uit
-  en vers onafhankelijk HomeWizard-vermogen onder 0,2 kW. Een ontbrekende binaire
-  laadstatus blokkeert dat bewijs niet.
+- Bij AI-optimalisatie bevestigen de uitgeschakelde laadpaal en een verse
+  onafhankelijke meting onder 0,2 kW de stop. Bij Eigen verbruik volstaat voor
+  de eerste gewone stoppoging ook een nieuwe meting van de ingestelde
+  reservebron. Na een vervolgactie of een time-out is altijd een nieuwe
+  onafhankelijke meting nodig.
 - Het totale opdrachtplafond telt alle gemeten IQ-energie mee, ook Green. Veranderde
   bedieningsbronnen worden geweigerd zolang de eigen laadactie loopt. Bij onvoorziene bronuitval probeert alleen de vastgelegde oude bediening
   na maximaal 120 seconden ontbrekende terugmelding begrensd negatief af te ronden; een nieuwe externe opdracht gaat altijd voor.

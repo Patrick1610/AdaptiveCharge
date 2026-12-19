@@ -540,108 +540,342 @@ def legacy_limit(c, vehicle):
             "writer_identity": [writer], "connection_id": c.sessions[vehicle].connection_id}
 
 
+def attach_actuators(hass, c, v, *, same_car=True):
+    """Match the charger and vehicle by their own HA device, never entity names."""
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    registry = er.async_get(hass)
+    hass.config_entries._entries[c.entry.entry_id] = c.entry
+    for platform, keys in (
+        ("enphase_ev", (("switch.ev_charger", "charging"),)),
+        ("tessie", (("sensor.tesla_soc", "charge_level"), ("binary_sensor.tesla_cable", "cable"), ("number.tesla_limit", "charge_state_charge_limit_soc"),
+                    ("switch.tesla_charge", "charge_state_charging_state"))),
+    ):
+        for entity, key in keys:
+            ident = "other" if not same_car and key.startswith("charge_state_") else platform
+            device = dr.async_get(hass).async_get_or_create(config_entry_id=c.entry.entry_id, identifiers={(platform, ident)})
+            domain, obj = entity.split(".")
+            old = hass.states.get(entity)
+            hass.states.async_remove(entity)
+            item = registry.async_get_or_create(domain, platform, obj, suggested_object_id=obj,
+                                                device_id=device.id, translation_key=key)
+            assert item.entity_id == entity
+            hass.states.async_set(entity, old.state if old else "on", dict(old.attributes) if old else {})
+    change_profile(c, v, vehicle_charge_switch_entity="switch.tesla_charge")
+
+
+def set_cap(hass, limit, **extra):
+    hass.states.async_set("number.tesla_limit", limit,
+                          {"unit_of_measurement": "%", "min": 50, "max": 100, "step": 1, **extra})
+
+
 @pytest.mark.asyncio
-async def test_confirmation_does_not_change_car_limit_or_reset_energy(tmp_path):
+@pytest.mark.parametrize("cap,target,arm,expected", [
+    (85, 90, False, 85), (85, 90, True, 90), (95, 90, True, 90), (95, 90, False, 90),
+    (70, 75, True, 75), (70, 75, False, 70), (80, 90, False, 80),
+])
+async def test_existing_limit_or_one_raise_on_explicit_start(tmp_path, cap, target, arm, expected):
+    hass, c, v, calls = await controlled(tmp_path, ai=True)
+    try:
+        attach_actuators(hass, c, v)
+        set_cap(hass, cap)
+        change_profile(c, v, allow_limit_raise=True, maximum_soc=99)
+        origin = c.sessions[v].origin_meter
+        if arm:
+            c.arm_limit(v)
+        assert not calls
+        await c.async_preview_action("start", v, {"target_range_km": target * 4})
+        row = (await tick(c, 3))["vehicles"][v]
+        assert not c.limit_armed(v) and c.sessions[v].origin_meter == origin
+        assert row["demand"]["effective_soc"] == expected
+        assert float(hass.states.get("number.tesla_limit").state) == max(cap, expected)
+        assert ("mode", "Manual") in calls
+        set_cap(hass, 80)
+        await c.async_preview_action("set_target", v, {"target_range_km": 380})
+        await tick(c, 2)
+        await c.async_preview_action("start", v, {})
+        assert (await tick(c))["vehicles"][v]["demand"]["effective_soc"] == 80
+        assert [x for x in calls if x[0] == "limit"] == ([("limit", target)] if expected > cap else [])
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["stale", "step", "stop", "replug", "wrong_device", "cancel", "legacy", "timeout"])
+async def test_unsafe_or_obsolete_limit_permission_cannot_write_again(tmp_path, cause):
+    hass, c, v, calls = await controlled(tmp_path, stale=cause == "stale")
+    try:
+        attach_actuators(hass, c, v, same_car=cause != "wrong_device")
+        set_cap(hass, 85, step=7 if cause == "step" else 1)
+        if cause == "wrong_device":
+            with pytest.raises(ValueError):
+                c.arm_limit(v)
+        elif cause == "legacy":
+            c.control.grant.update(above_80=True, confirmed_target_km=360)
+            change_profile(c, v, allow_limit_raise=True, maximum_soc=100)
+        else:
+            c.arm_limit(v)
+        if cause == "stop":
+            await c.async_preview_action("stop", v, {})
+        elif cause == "cancel":
+            c.disarm_limit(v)
+        elif cause == "replug":
+            hass.states.async_set("binary_sensor.evse_plug", "off")
+            hass.states.async_set("binary_sensor.evse_plug", "on")
+        elif cause == "timeout":
+            async def no_reply(call):
+                calls.append(("attempt", call.data["value"]))
+                raise TimeoutError
+            hass.services.async_register("number", "set_value", no_reply)
+        await c.async_preview_action("start", v, {"target_range_km": 360})
+        row = (await tick(c, 3))["vehicles"][v]
+        assert row["demand"]["effective_soc"] == 85 and not c.limit_armed(v)
+        assert [x for x in calls if x[0] in ("limit", "attempt")] == ([("attempt", 90)] if cause == "timeout" else [])
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_delayed_raise_only_opens_budget_on_readback_even_at_old_cap(tmp_path):
+    hass, c, v, calls = await controlled(tmp_path, ai=True)
+    try:
+        attach_actuators(hass, c, v)
+        set_cap(hass, 85)
+        for key, value, unit in (("soc", 85, "%"), ("range", 340, "km"), ("energy", 59.5, "kWh")):
+            hass.states.async_set("sensor.tesla_" + key, value, {"unit_of_measurement": unit})
+        async def delay(call):
+            calls.append(("attempt", call.data["value"]))
+        hass.services.async_register("number", "set_value", delay)
+        c.arm_limit(v)
+        await c.async_preview_action("start", v, {"target_range_km": 360})
+        await tick(c, 2)
+        assert c.sessions[v].phase == "watching" and calls == [("attempt", 90)]
+        set_cap(hass, 90)
+        await tick(c, 3)
+        assert c.sessions[v].phase == "scheduled" and c.sessions[v].remaining_kwh > 0
+        assert calls[-1] == ("switch", "on")
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["goal", "explicit", "no_service", "wrong_device", "stale", "idle", "changed_generation",
+                                 "paal_timeout", "charger_only", "does_not_stop", "missing_meter", "lost_car", "full_range"])
+async def test_false_off_requires_meter_evidence_then_one_vehicle_stop(tmp_path, case):
+    hass, c, v, calls = await controlled(tmp_path, ai=True, cable_identity=True)
+    try:
+        attach_actuators(hass, c, v, same_car=case != "wrong_device")
+        if case == "full_range":
+            change_profile(c, v, kind="id3")
+            hass.states.async_set("sensor.tesla_range", 420, {"unit_of_measurement": "km"})
+        notices = AsyncMock()
+        hass.services.async_register("persistent_notification", "create", notices)
+        await c.async_preview_action("start", v, {"target_range_km": 300})
+        await tick(c, 3)
+        assert c.control.owned_manual
+        async def stuck(call):
+            calls.append((call.domain, call.data["entity_id"]))
+            if case == "paal_timeout" and call.data["entity_id"] == "switch.ev_charger":
+                raise TimeoutError
+            if case == "charger_only" and call.domain == "enphase_ev":
+                hass.states.async_set("sensor.hw_power", 7, {"unit_of_measurement": "W"})
+            if call.data["entity_id"] == "switch.tesla_charge" and case != "does_not_stop":
+                hass.states.async_set("switch.tesla_charge", "off", context=call.context)
+                hass.states.async_set("sensor.hw_power", 6, {"unit_of_measurement": "W"})
+        hass.services.async_register("switch", "turn_off", stuck)
+        if case != "no_service":
+            hass.services.async_register("enphase_ev", "stop_charging", stuck)
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("binary_sensor.ev_charging", "off")
+        hass.states.async_set("sensor.hw_power", 5615, {"unit_of_measurement": "W"})
+        if case == "explicit":
+            await c.async_preview_action("stop", v, {})
+        else:
+            for key, value, unit in (("soc", 73, "%"), ("range", 420 if case == "full_range" else 301.16, "km"), ("energy", 51.1, "kWh")):
+                hass.states.async_set("sensor.tesla_" + key, value, {"unit_of_measurement": unit})
+            hass.states.async_set("sensor.car_capture", datetime.now(timezone.utc).isoformat())
+            await tick(c)
+        await tick(c)
+        assert calls[-1] == ("switch", "switch.ev_charger") and c.control.pending["attempts"] == 1
+        pending = c.control.pending
+        pending["sent"] -= 31
+        pending["last_attempt"] -= 31
+        hass.states.async_set("sensor.hw_power", 5614, {"unit_of_measurement": "W"})
+        await tick(c)
+        assert calls[-1] == ("switch" if case == "no_service" else "enphase_ev", "switch.ev_charger")
+        pending["sent"] -= 31
+        pending["last_attempt"] -= 31
+        if case == "changed_generation":
+            pending["stop_generation"] -= 1
+        if case == "stale":
+            hass.states.async_set("sensor.car_capture", "2020-01-01T00:00:00Z")
+        if case == "lost_car":
+            hass.states.async_set("binary_sensor.tesla_cable", "unavailable")
+        if case == "missing_meter":
+            hass.states.async_set("sensor.hw_power", "unavailable")
+        elif case != "charger_only":
+            hass.states.async_set("sensor.hw_power", 10 if case == "idle" else 5613, {"unit_of_measurement": "W"})
+        row = (await tick(c, 4))["vehicles"][v]
+        via_car = case in {"goal", "explicit", "no_service", "paal_timeout", "does_not_stop"}
+        assert calls.count(("switch", "switch.tesla_charge")) == int(via_car)
+        if via_car:
+            assert row["vehicle_stop_attempt"]["entity_id"] == "switch.tesla_charge"
+            assert sum("switch.tesla_charge" in n.args[0].data["message"] for n in notices.call_args_list) == 1
+        else:
+            assert row["vehicle_stop_attempt"] is None
+        if case == "explicit":
+            assert c.sessions[v].terminal and c.control.ai_stop_latched
+            assert ("mode", "Smart") not in calls
+        elif case == "does_not_stop":
+            assert pending["stop_route"] == "vehicle"
+            pending["sent"] -= 70
+            await tick(c, 3)
+            assert c.control.fault == "actuator_feedback_timeout"
+            assert "Controleer direct het laadvermogen" in notices.call_args.args[0].data["message"]
+            assert ("mode", "Smart") not in calls
+            assert calls.count(("switch", "switch.tesla_charge")) == 1
+        elif via_car or case in {"idle", "charger_only"}:
+            assert not c.sessions[v].terminal and c.sessions[v].phase == "watching"
+            assert calls[-1] == ("mode", "Smart")
+        else:
+            assert ("mode", "Smart") not in calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_green_stop_accepts_post_stop_fallback_but_cannot_escalate_from_it(tmp_path):
     hass, c, v, calls = await controlled(tmp_path)
     try:
-        change_profile(c, v, allow_limit_raise=True, maximum_soc=95)
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "fallback_power_entity": "sensor.ev_power"}))
+        await c.async_preview_action("start", v, {})
         await tick(c, 3)
-        origin = c.sessions[v].origin_meter
-        generation = c.generation
-        with pytest.raises(ValueError, match="83%"):
-            await c.async_preview_action("start", v, {"target_range_km": 330})
-        assert c.generation == generation and c.target(c.profile(v)) == 250
-        await c.async_preview_action("confirm_above_80", v, {})
-        row = (await tick(c, 3))["vehicles"][v]
-        assert c.sessions[v].origin_meter == origin and c.generation == generation + 1
-        assert row["demand"]["effective_soc"] == 80 and row["demand"]["limited"]
-        assert hass.states.get("number.tesla_limit").state == "80"
-        assert not row.get("confirmation_required")
         await c.async_control_stop(v)
-        await tick(c, 5)
+        await tick(c)
+        assert c.control.pending["kind"] == "stop"
+        hass.states.async_set("sensor.hw_power", "unavailable")
+        hass.states.async_set("sensor.ev_power", 0, {"unit_of_measurement": "W"})
+        await tick(c, 3)
+        assert calls[-1] == ("mode", "Green") and not c.control.pending and not c.control.fault
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["enphase_ev", "last_switch_retry", "late"])
+async def test_green_escalation_or_late_stop_cannot_use_an_evse_zero(tmp_path, stage):
+    hass, c, v, calls = await controlled(tmp_path)
+    try:
+        attach_actuators(hass, c, v)
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "fallback_power_entity": "sensor.ev_power"}))
+        await c.async_preview_action("start", v, {})
+        await tick(c, 3)
+        now = datetime.now(timezone.utc).timestamp()
+        await c.control._begin("stop", now - (130 if stage == "late" else 31))
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("binary_sensor.ev_charging", "off")
+        hass.states.async_set("sensor.hw_power", 5615, {"unit_of_measurement": "W"})
+        if stage == "late":
+            c.control.pending["late_stop_generation"] = c.sessions[v].generation
+            c.control.fault = "actuator_feedback_timeout"
+        else:
+            direct = AsyncMock()
+            hass.services.async_register("enphase_ev", "stop_charging", direct)
+            await c.control._retry_negative("switch", "turn_off", "switch.ev_charger", datetime.now(timezone.utc).timestamp())
+            direct.assert_awaited_once()
+            assert c.control.pending["stop_route"] == "enphase_ev"
+            if stage == "last_switch_retry":
+                c.control.pending.update(attempts=3, stop_route="charger_switch")
+        hass.states.async_set("sensor.hw_power", "unavailable")
+        hass.states.async_set("sensor.ev_power", 0, {"unit_of_measurement": "W"})
+        def confirmed():
+            from custom_components.adaptive_charge_preview.sources import physical_power
+            at = datetime.now(timezone.utc).timestamp()
+            if stage == "late":
+                return c.control._late_stop_confirmed(c.sessions[v], at)
+            return c.control._stop_power_confirmed(physical_power(hass, c.control.config, at))
+        assert not confirmed()
+        assert ("mode", "Green") not in calls
+        hass.states.async_set("sensor.hw_power", 6, {"unit_of_measurement": "W"})
+        assert confirmed()
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_stop_losing_evidence_during_save_keeps_the_attempt(tmp_path):
+    hass, c, v, calls = await controlled(tmp_path, ai=True)
+    try:
+        attach_actuators(hass, c, v)
+        await c.async_preview_action("start", v, {})
+        await tick(c, 3)
+        now = datetime.now(timezone.utc).timestamp()
+        await c.control._begin("stop", now - 65)
+        c.control.pending.update(attempts=2, last_attempt=now - 32)
+        previous = c.control.pending.copy()
+        assert c.control._stop_route(3, previous["last_attempt"], now)[2] == "switch.tesla_charge"
+        save = c._save
+        async def changed(**kwargs):
+            await save(**kwargs)
+            hass.states.async_set("sensor.hw_power", 0, {"unit_of_measurement": "W"})
+        with patch.object(c, "_save", changed):
+            await c.control._retry_negative("switch", "turn_off", "switch.ev_charger", now)
+        assert c.control.pending == previous and ("switch", "off") not in calls
+        assert c.control.as_dict()["pending"] == previous
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["missing_soc", "unregistered_soc", "pending", "plug_change"])
+async def test_unsafe_arming_and_pending_start(tmp_path, cause):
+    hass, c, v, calls = await controlled(tmp_path, ai=True)
+    try:
+        attach_actuators(hass, c, v)
+        set_cap(hass, 85)
+        if cause.endswith("soc"):
+            change_profile(c, v, soc_entity=None if cause == "missing_soc" else "sensor.unregistered")
+            with pytest.raises(ValueError):
+                c.arm_limit(v)
+            assert c.control.vehicle_actuator(v, "vehicle_charge_switch_entity", "switch") is None
+        elif cause == "plug_change":
+            seen = []
+            unsub = c.async_add_listener(lambda: seen.append(c.limit_armed(v)))
+            c.arm_limit(v)
+            hass.states.async_set("binary_sensor.evse_plug", "off")
+            await hass.async_block_till_done()
+            unsub()
+            assert seen[0] and not seen[-1] and not c.limit_armed(v)
+        else:
+            await c.async_preview_action("start", v, {})
+            await tick(c, 3)
+            await c.control._begin("stop", datetime.now(timezone.utc).timestamp())
+            c.arm_limit(v)
+            await c.async_preview_action("start", v, {"target_range_km": 360})
+            assert not c.limit_armed(v)
         assert not any(action == "limit" for action, _ in calls)
     finally:
         await close(hass, c)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("maximum", [80, 95])
-async def test_active_target_edit_requires_confirmation_even_with_legacy_opt_in(tmp_path, maximum):
-    hass, c, v, calls = await controlled(tmp_path)
+async def test_higher_cap_during_ai_watch_credits_energy_after_vehicle_capture(tmp_path):
+    hass, c, v, calls = await controlled(tmp_path, ai=True)
     try:
-        notices = []
-        async def record(call):
-            notices.append((call.service, call.data))
-        for service in ("create", "dismiss"):
-            hass.services.async_register("persistent_notification", service, record)
-        change_profile(c, v, allow_limit_raise=True, maximum_soc=maximum)
-        await c.async_preview_action("set_target", v, {"target_range_km": 330})
-        row = (await tick(c, 3))["vehicles"][v]
-        assert row["confirmation_required"] and not row["eligible_for_boost"]
-        hass.states.async_set("number.tesla_limit", 82, {"unit_of_measurement": "%"})
-        await tick(c, 4)
-        assert not calls and hass.states.get("number.tesla_limit").state == "82"
-        await hass.async_block_till_done()
-        assert len(notices) == 1 and c.profiles[v]["name"] in notices[0][1]["title"]
-        assert "330 km" in notices[0][1]["message"] and "Bevestig boven 80%" in notices[0][1]["message"]
-        await c.async_preview_action("set_target", v, {"target_range_km": 280})
+        c.sessions.clear()
+        c.control.grant = None
+        set_cap(hass, 85)
+        for key, value, unit in (("soc", 85, "%"), ("range", 340, "km"), ("energy", 59.5, "kWh")):
+            hass.states.async_set("sensor.tesla_" + key, value, {"unit_of_measurement": unit})
+        await c.async_preview_action("start", v, {"target_range_km": 360, "departure": "now"})
         await tick(c, 2)
-        await hass.async_block_till_done()
-        assert [action for action, _ in notices] == ["create", "dismiss"]
-        assert notices[0][1]["notification_id"] == notices[1][1]["notification_id"]
-    finally:
-        await close(hass, c)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["expired", "attachment", "stop", "edit", "again"])
-async def test_high_start_fails_closed_on_change_or_double_start(tmp_path, change):
-    hass, c, v, calls = await controlled(tmp_path)
-    try:
-        await c.async_preview_action("start", v, {"target_range_km": 320})
-        with pytest.raises(ValueError, match="81%"):
-            await c.async_preview_action("start", v, {"target_range_km": 321})
-        if change == "expired":
-            c._confirmation["at"] -= 121
-        elif change == "attachment":
-            hass.states.async_set("sensor.connection", "replacement")
-        elif change == "stop":
-            await c.async_preview_action("stop", v, {})
-        elif change == "edit":
-            await c.async_preview_action("set_target", v, {"target_range_km": 200})
-        else:
-            with pytest.raises(ValueError, match="81%"):
-                await c.async_preview_action("start", v, {"target_range_km": 321})
-            assert not calls and c.target(c.profile(v)) == 320
-            return
-        with pytest.raises(ValueError):
-            await c.async_preview_action("confirm_above_80", v, {})
-        assert not calls
-    finally:
-        await close(hass, c)
-
-
-@pytest.mark.asyncio
-async def test_confirmed_target_survives_reload_but_cannot_authorise_later_raise(tmp_path):
-    from custom_components.adaptive_charge_preview.control import ChargerControl
-    hass, c, v, calls = await controlled(tmp_path, ai=True, cable_identity=True)
-    try:
-        hass.states.async_set("number.tesla_limit", 95, {"unit_of_measurement":"%"})
-        with pytest.raises(ValueError, match="83%"):
-            await c.async_preview_action("start", v, {"target_range_km": 330})
-        # Recomputed 84% instead of 83%, still exactly the same high-range order.
-        hass.states.async_set("sensor.tesla_range", 198, {"unit_of_measurement": "km"})
-        await c.async_preview_action("confirm_above_80", v, {})
-        saved = c.control.as_dict()
-        restored = ChargerControl(c)
-        restored.restore(saved)
-        assert restored.grant["confirmed_target_km"] == 330
-        await tick(c, 4)
-        assert calls.count(("switch", "on")) == 1
-        await c.async_preview_action("set_target", v, {"target_range_km": 350})
-        row = (await tick(c, 4))["vehicles"][v]
-        assert row["confirmation_required"] and calls[-1] == ("switch", "off")
-        assert "confirmed_target_km" not in c.control.grant
+        assert c.sessions[v].phase == "watching"
+        hass.states.async_set("sensor.iq_energy", 101, {"unit_of_measurement": "kWh"})
+        await tick(c)
+        set_cap(hass, 90)
+        await tick(c, 3)
+        assert c.sessions[v].origin_meter == 100
+        assert c.sessions[v].remaining_kwh == pytest.approx(5 * .7 * 1.15 - 1)
+        assert calls[-1] == ("switch", "on")
         assert not any(action == "limit" for action, _ in calls)
     finally:
         await close(hass, c)

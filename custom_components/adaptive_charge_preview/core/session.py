@@ -45,6 +45,7 @@ class Session:
     goal_applied_at: float | None = None
     goal_full_range_km: float | None = None
     below_meter: float | None = None
+    watched_limit: float | None = None
 
     def refresh_charger_token(self, connection_id: str) -> None:
         """Record a device-token refresh without resetting logical ownership.
@@ -129,6 +130,12 @@ class Session:
             self.reference_measured_at = demand.measured_at
         if goal is not None:
             self.goal_observed_at = goal.measured_at
+            if goal.reached:
+                self.watched_limit = snapshot.limit_soc.value if demand.limited else None
+            elif self.watched_limit is not None and goal.effective_soc is not None and goal.effective_soc > self.watched_limit:
+                # A higher reported cap opens the existing target, preserving all meter credits.
+                self.confirmed_soc, self.tolerated_soc, self.below_since, self.below_meter = None, None, None, None
+                self.watched_limit = None
         if goal is not None and goal.reached and finite(meter) is None:
             # Goal evidence needs only the actual goal fields, not a capture
             # timestamp on the battery-energy estimate or a working AC meter.
@@ -330,6 +337,7 @@ class Session:
         if self.anchor_need is not None:
             self.anchor_need += new_demand.needed_kwh - old_demand.needed_kwh
         self.target_km = target_km
+        self.watched_limit = None
         self.confirmed_soc, self.tolerated_soc, self.below_since, self.below_meter = None, None, None, None
 
     def as_dict(self) -> dict[str, Any]:
@@ -351,6 +359,8 @@ class Session:
         if not isinstance(session.connection_aliases,(list,tuple)) or len(session.connection_aliases)>8 or any(not isinstance(x,str) or not x for x in session.connection_aliases):
             raise ValueError("Invalid attachment aliases")
         session.connection_aliases = tuple(session.connection_aliases)
+        if session.watched_limit is not None and (not number(session.watched_limit) or not 0 < session.watched_limit <= 100):
+            raise ValueError("Invalid observed charge limit")
         if type(session.anchor_provisional) is not bool:
             raise ValueError("Invalid provisional anchor flag")
         if type(session.terminal) is not bool or type(session.meter_fault) is not bool or type(session.identity_gap) is not bool or session.phase not in {"idle", "waiting_data", "blocked", "watching", "within_tolerance", "scheduled", "verifying"} or not isinstance(session.reason, str):

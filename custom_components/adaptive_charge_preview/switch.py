@@ -16,6 +16,31 @@ from .entity import PreviewEntity
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     """One master for the shared charger, never one competing master per car."""
     async_add_entities([ControlMaster(entry.runtime_data)])
+    for vehicle_id, profile in entry.runtime_data.profiles.items():
+        if profile.get("limit_entity", "").startswith("number."):
+            async_add_entities([RaiseLimit(entry.runtime_data, vehicle_id)], config_subentry_id=vehicle_id)
+
+
+class RaiseLimit(PreviewEntity, SwitchEntity):
+    """One explicit Start on this attachment. Never restored or inherited."""
+
+    _attr_icon = "mdi:battery-arrow-up"
+
+    def __init__(self, coordinator: PreviewCoordinator, vehicle_id: str) -> None:
+        super().__init__(coordinator, "raise_limit", vehicle_id)
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.limit_armed(self.vehicle_id)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        try:
+            self.coordinator.arm_limit(self.vehicle_id)
+        except ValueError as exc:
+            raise ServiceValidationError(str(exc)) from exc
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self.coordinator.disarm_limit(self.vehicle_id)
 
 
 class ControlMaster(PreviewEntity, SwitchEntity):

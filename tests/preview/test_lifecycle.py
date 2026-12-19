@@ -63,10 +63,11 @@ async def test_full_setup_platforms_and_unload_are_read_only(tmp_path):
         assert e.runtime_data.data["control_enabled"] is False
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),e.entry_id)
         assert len(registered)==11
-        confirm = next(item for item in registered if item.translation_key == "confirm_above_80")
-        assert confirm.domain == "button" and confirm.config_subentry_id
+        permission = next(item for item in registered if item.translation_key == "raise_limit")
+        assert permission.domain == "switch" and permission.config_subentry_id
+        assert hass.states.get(permission.entity_id).state == "off"
         car_sensor = next(item for item in registered if item.translation_key == "preview" and item.config_subentry_id)
-        assert "waiting_confirmation" in hass.states.get(car_sensor.entity_id).attributes["options"]
+        assert "waiting_confirmation" not in hass.states.get(car_sensor.entity_id).attributes["options"]
         assert sum(item.config_subentry_id is not None for item in registered)==8
         devices=device_registry.async_entries_for_config_entry(device_registry.async_get(hass),e.entry_id)
         manifest=json.loads((Path(__file__).resolve().parents[2]/"custom_components"/DOMAIN/"manifest.json").read_text())
@@ -174,6 +175,18 @@ async def test_upgrade_removes_only_the_historical_charger_bindings(tmp_path, so
     finally:
         await hass.config_entries.async_unload(configured.entry_id)
         await hass.async_stop()
+
+
+@pytest.mark.parametrize("kind", ["tesla", "id3"])
+@pytest.mark.parametrize("limit", ["number.limit", "sensor.limit"])
+def test_vehicle_schema_accepts_configured_actuators_and_removes_legacy_permissions(kind, limit):
+    from custom_components.adaptive_charge_preview.config_flow import vehicle_schema
+    schema = vehicle_schema()
+    data = schema({"kind": kind, "name": "Car", "soc_entity": "sensor.level",
+                   "battery_entity": "sensor.energy", "range_entity": "sensor.range", "limit_entity": limit,
+                   "cable_entity": "binary_sensor.connected", "vehicle_charge_switch_entity": "switch.charge"})
+    assert data["limit_entity"] == limit and data["vehicle_charge_switch_entity"] == "switch.charge"
+    assert not set(schema.schema).intersection({"maximum_soc", "allow_limit_raise", "limit_writer_entity"})
 
 
 @pytest.mark.asyncio

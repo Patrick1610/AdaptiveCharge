@@ -237,7 +237,8 @@
             "battery_entity": "Select available energy at the current battery charge. Total battery capacity is a different quantity.",
             "soh_entity": "Only the full-range method applies this correction. Remaining range is not corrected for SOH a second time. Without an SOH source, the full-range method uses 100%.",
             "measurement_time_entity": "When the vehicle measured the data. HA reception time is not a substitute. Delayed data does not erase an existing bounded energy allowance.",
-            "vehicle_charge_switch_entity": "Optional and available only with current remaining range. The control must actually start and stop charging through this vehicle.",
+            "limit_entity": "A sensor is read only. Select an adjustable limit on this car to allow Raise charge limit before Start.",
+            "vehicle_charge_switch_entity": "With remaining range, this switch can help start charging and stop it if the charger keeps delivering power. Choose the charging switch of the same car as the cable and battery level sensors.",
             "planning_power_kw": "Use 0 to follow the normal or safe capacity of the charger. A positive value only caps planning power."
           }
         },
@@ -269,7 +270,8 @@
             "battery_entity": "Select available energy at the current battery charge. Total battery capacity is a different quantity.",
             "soh_entity": "Only the full-range method applies this correction. Remaining range is not corrected for SOH a second time. Without an SOH source, the full-range method uses 100%.",
             "measurement_time_entity": "When the vehicle measured the data. HA reception time is not a substitute. Delayed data does not erase an existing bounded energy allowance.",
-            "vehicle_charge_switch_entity": "Optional and available only with current remaining range. The control must actually start and stop charging through this vehicle.",
+            "limit_entity": "A sensor is read only. Select an adjustable limit on this car to allow Raise charge limit before Start.",
+            "vehicle_charge_switch_entity": "With remaining range, this switch can help start charging and stop it if the charger keeps delivering power. Choose the charging switch of the same car as the cable and battery level sensors.",
             "planning_power_kw": "Use 0 to follow the normal or safe capacity of the charger. A positive value only caps planning power."
           }
         }
@@ -290,7 +292,6 @@
         "name": "Charge control",
         "state": {
           "idle": "No active request",
-          "waiting_confirmation": "Awaiting confirmation above 80%",
           "waiting_data": "Waiting for data",
           "watching": "Target monitoring",
           "charging": "Charging observed",
@@ -331,14 +332,14 @@
       }
     },
     "switch": {
+      "raise_limit": {
+        "name": "Raise charge limit"
+      },
       "control_master": {
         "name": "Control master"
       }
     },
     "button": {
-      "confirm_above_80": {
-        "name": "Confirm above 80%"
-      },
       "start": {
         "name": "Start"
       },

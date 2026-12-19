@@ -19,14 +19,16 @@ class TessieCoordinator:
 
 
 def fixture(key, raw, published, unit):
-    source=State("sensor.selected",str(published),{"unit_of_measurement":unit})
+    domain = "number" if key == "charge_state_charge_limit_soc" else "sensor"
+    source=State(f"{domain}.selected",str(published),{"unit_of_measurement":unit})
     coordinator=TessieCoordinator({key:raw,"charge_state_timestamp":1_794_556_000_000})
     entity=SimpleNamespace(coordinator=coordinator,entity_description=SimpleNamespace(data_key=key,key=key))
-    hass=SimpleNamespace(data={er.DATA_REGISTRY:SimpleNamespace(entities={},async_get=lambda e:SimpleNamespace(platform="tessie")),DATA_INSTANCES:{"sensor":SimpleNamespace(get_entity=lambda e:entity)}})
+    hass=SimpleNamespace(data={er.DATA_REGISTRY:SimpleNamespace(entities={},async_get=lambda e:SimpleNamespace(platform="tessie")),DATA_INSTANCES:{domain:SimpleNamespace(get_entity=lambda e:entity)}})
     return hass,source,entity
 
 
 @pytest.mark.parametrize("key,raw,published,unit",[
+    ("charge_state_charge_limit_soc",85,85,"%"),
     ("charge_state_usable_battery_level",42,42,"%"),
     ("charge_state_energy_remaining",33.62,33.62,"kWh"),
     ("charge_state_est_battery_range",120,193.12128,"km"),

@@ -23,7 +23,6 @@ def test_actuators_confined_to_executor_no_network_or_subprocesses():
         tree=ast.parse(path.read_text())
         parents={child:parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         dispatchers=set()
-        confirmation_services=set()
         dispatch_callers=set()
         for node in ast.walk(tree):
             if isinstance(node,ast.Call):
@@ -38,21 +37,16 @@ def test_actuators_confined_to_executor_no_network_or_subprocesses():
                         continue
                     dispatchers.add(owner.name)
                     assert ast.unparse(node.func)=="self.hass.services.async_call"
-                    assert owner.name in {"_dispatch","_notify_fault","_notify_limit","sync_confirmation_notice"}
+                    assert owner.name in {"_dispatch","_notify_fault","_notify_limit"}
                     if owner.name!="_dispatch":
                         assert isinstance(node.args[0],ast.Constant) and node.args[0].value=="persistent_notification"
                         assert isinstance(node.args[1],ast.Constant)
-                        if owner.name=="sync_confirmation_notice":
-                            confirmation_services.add(node.args[1].value)
-                            assert ast.unparse(node.args[2]) == "data"
-                        else:
-                            assert node.args[1].value=="create"
+                        assert node.args[1].value=="create"
                     continue
                 assert name not in forbidden, f"Forbidden call {name} in {path}"
         if path.name=="control.py":
-            assert dispatchers=={"_dispatch","_notify_fault","_notify_limit","sync_confirmation_notice"}
-            assert confirmation_services=={"create","dismiss"}
-            assert dispatch_callers=={"_call","_price_charge_write"}
+            assert dispatchers=={"_dispatch","_notify_fault","_notify_limit"}
+            assert dispatch_callers=={"_call","_price_charge_write","raise_for_start","_retry_negative"}
     manifest=json.loads((PACKAGE/"manifest.json").read_text())
     assert manifest["domain"]=="adaptive_charge_preview" and not manifest["requirements"]
     assert (PACKAGE/"switch.py").exists()

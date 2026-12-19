@@ -228,7 +228,7 @@ def charger_source_errors(hass: Any, data: dict[str, Any]) -> dict[str, str]:
 
 
 def vehicle_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
-    """Select read-only vehicle measurements and an optional charging switch."""
+    """Select vehicle readings, a reported or adjustable limit and the charging switch."""
     data = defaults or {}
     # Keep stored values stable: the visible choices describe input semantics.
     fields: dict[Any, Any] = {
