@@ -192,6 +192,28 @@ def power_kw(hass: HomeAssistant, entity_id: str | None, now: float) -> dict[str
     return {"kw": value if valid else None, "received_at": m.received_at, "fresh": valid, "positive": bool(valid and value >= 0.2)}
 
 
+def charger_phase_currents(hass: HomeAssistant, entity_id: str | None, now: float) -> list[float] | None:
+    """Optional HomeWizard phase feedback, never a setpoint or a power estimate."""
+    registry = hass.data.get(er.DATA_REGISTRY)
+    meter = registry.async_get(entity_id) if registry and entity_id and hasattr(registry, "entities") else None
+    if not meter or not meter.device_id or meter.platform != "homewizard":
+        return None
+    phases = {}
+    for entry in er.async_entries_for_device(registry, meter.device_id):
+        if entry.platform != meter.platform or entry.config_entry_id != meter.config_entry_id or entry.domain != "sensor":
+            continue
+        for phase in (1, 2, 3):
+            key = f"current_phase_{phase}"
+            if entry.translation_key != key and not entry.entity_id.endswith("_" + key):
+                continue
+            current = measurement(hass, entry.entity_id)
+            if (phase in phases or current.unit != "A" or current.value is None or current.value < 0
+                    or current.received_at is None or not 0 <= now - current.received_at <= MAX_POWER_AGE):
+                return None
+            phases[phase] = current.value
+    return [phases[i] for i in (1, 2, 3)] if len(phases) == 3 else None
+
+
 def physical_power(hass: HomeAssistant, config: dict[str,Any], now: float) -> dict[str,Any]:
     """Prefer independent power, otherwise the explicitly bound EVSE reading."""
     source = config.get("power_entity")
@@ -253,7 +275,7 @@ def published_price_interval(row: Any, config: dict[str, Any], timezone: str) ->
     return start, end, buy
 
 
-def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float) -> tuple[list[Tariff], list[str]]:
+def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float, *, imports: list[Tariff] | None = None) -> tuple[list[Tariff], list[str]]:
     """Adapt published prices, export compensation and the live solar forecast."""
     source = state(hass, config.get("price_entity"))
     if source is None:
@@ -316,6 +338,10 @@ def price_rows(hass: HomeAssistant, config: dict[str, Any], now: float) -> tuple
         hour = int(a // 3600) * 3600
         solar = max(0.0, forecasts.get(float(hour), 0.0) - house)
         rows.append(Tariff(a, b, buy, sell, solar))
+    # Settlement may split a quarter at daylight boundaries. Import control
+    # requires the supplier's original, complete publication.
+    if imports is not None:
+        imports.extend(rows)
     if config.get("export_contract") == "zonneplan":
         from .tariffs import export_is_known, export_tariffs
         rows, contract_warnings = export_tariffs(hass, rows, config, now)

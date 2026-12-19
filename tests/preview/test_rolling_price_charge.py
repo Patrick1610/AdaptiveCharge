@@ -23,6 +23,36 @@ CHARGING_AMPS = "number.test_ev_amps"
 AMP_ATTRIBUTES = {"unit_of_measurement": "A", "min": 6, "max": 16, "step": 1}
 
 
+@pytest.mark.asyncio
+async def test_seven_days_of_imports_survive_fourteen_daylight_splits(tmp_path):
+    from custom_components.adaptive_charge_preview.sources import price_rows
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        now = datetime(2026, 12, 19, tzinfo=timezone.utc).timestamp()
+        history = [{"time": now - i * 900, "price": .30} for i in range(672, 0, -1)]
+        hass.states.async_set("sensor.price", .19, {"data": [*history, {"time": now, "price": .19}]})
+        config = {**c.entry.data, "rolling_price_hours": 168, "export_contract": "zonneplan",
+                  "zonneplan_tax_valid_until": "2026-12-31", "zonneplan_tax_eur_kwh": .11}
+        object.__setattr__(c.entry, "data", MappingProxyType(config))
+
+        def solar_event(_, event, day):
+            return datetime(day.year, day.month, day.day, 7 if event == "sunrise" else 15, 38, tzinfo=timezone.utc)
+
+        with patch("custom_components.adaptive_charge_preview.tariffs.get_astral_event_date", solar_event):
+            raw = []
+            rows, _ = price_rows(hass, config, now, imports=raw)
+            assert len(quarter_imports(rows)) == 673 - 14
+            assert len(quarter_imports(raw)) == 673
+            policy = c.rolling_policy(now)
+            assert policy["known_quarters"] == 672 and policy["requested_amps"] == 16
+            c._price_history.clear()
+            hass.states.async_set("sensor.price", .19, {"data": [*history[1:], {"time": now, "price": .19}]})
+            assert c.rolling_policy(now)["requested_amps"] == 0
+            assert not calls
+    finally:
+        await close(hass, c)
+
+
 def test_full_rolling_window_excludes_the_current_quarter_and_accepts_negative_prices():
     quarter = 1_800_000_000
     prices = {start: -0.02 for start in range(quarter - 86400, quarter, 900)}
@@ -39,8 +69,8 @@ def test_full_rolling_window_excludes_the_current_quarter_and_accepts_negative_p
 
 
 @pytest.mark.parametrize("average,current,amps", [
-    (.40, .40, 0), (.40, .39, 6), (.40, .30, 6), (.40, .299, 16),
-    (-.04, -.04, 0), (-.04, -.05, 6), (-.04, -.051, 16), (0, -.01, 16),
+    (.40, .40, 0), (.40, .39, 0), (.40, .36, 0), (.40, .359, 6), (.40, .28, 6), (.40, .279, 16),
+    (-.04, -.04, 0), (-.04, -.05, 6), (-.04, -.044, 0), (-.04, -.052, 6), (-.04, -.053, 16), (0, -.01, 16),
 ])
 def test_price_thresholds(average, current, amps):
     quarter = 1_800_000_000
@@ -156,7 +186,7 @@ async def test_restart_replaces_the_old_eight_amp_lease_with_the_new_default(tmp
 
 
 @pytest.mark.asyncio
-async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tmp_path):
+async def test_overcurrent_from_manual_mode_auto_start_stops_then_retries_once(tmp_path):
     hass, c, _, calls = await idle_charger(tmp_path, ai=True)
     try:
         async def uncommanded_power(call):
@@ -173,8 +203,55 @@ async def test_overcurrent_from_manual_mode_auto_start_is_stopped_and_latched(tm
         prices(hass, .25)
         await tick(c, 8)
         assert calls == [("limit", 6), ("switch", "off"), ("limit", 16)]
-        assert c.control.idle_blocked and c.control.price_charge["phase"] == "parked"
+        charge = c.control.price_charge
+        assert charge["phase"] == "parked" and not c.control.idle_blocked
         assert c.control.price_charge_audit == "price_charge_amps_exceeded"
+        assert charge["retry_after"] >= int(charge["sent"] // 900 + 1) * 900
+        await tick(c, 4)
+        assert not any(action == "capped_start" for action, _ in calls)
+        charge["retry_after"] = 0  # Simulate the next eligible quarter.
+        await tick(c, 3)
+        assert calls.count(("capped_start", 6)) == 1
+        hass.states.async_set("sensor.hw_power", 10000, {"unit_of_measurement": "W"})
+        await tick(c, 6)
+        assert c.control.idle_blocked and calls.count(("switch", "off")) == 2
+        assert calls.count(("capped_start", 6)) == 1
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["stop", "sustained", "higher_price", "unknown_amps"])
+async def test_no_retry_after_unsafe_peak_or_changed_conditions(tmp_path, event):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .25)
+        await tick(c, 4)
+        if event == "sustained":
+            async def no_stop(call):
+                calls.append(("switch", "off"))
+            hass.services.async_register("switch", "turn_off", no_stop)
+        hass.states.async_set("sensor.hw_power", 7300, {"unit_of_measurement": "W"})
+        await tick(c)
+        charge = c.control.price_charge
+        assert calls[-1] == ("switch", "off") and "retry_after" in charge
+        if event == "sustained":
+            charge["surge_at"] -= 12
+            hass.states.async_set("sensor.hw_power", 7400, {"unit_of_measurement": "W"})
+            await tick(c)
+            assert c.control.idle_blocked
+            return
+        await tick(c, 6)
+        if event == "stop":
+            await c.async_preview_action("stop", vehicle, {})
+        elif event == "unknown_amps":
+            hass.states.async_set(CHARGING_AMPS, "unavailable")
+        else:
+            prices(hass, .29)
+        charge["retry_after"] = 0
+        await tick(c, 4)
+        assert calls.count(("capped_start", 6)) == 1
+        assert hass.states.get("switch.ev_charger").state == "off"
     finally:
         await close(hass, c)
 
@@ -418,7 +495,31 @@ async def test_recorder_backfill_uses_configured_window_and_preserves_live_price
         policy = (await tick(reloaded))["rolling_price_policy"]
         assert policy["mean_eur_kwh"] == pytest.approx((.31 + .32 + .34 + .35) / 4)
         assert policy["required_quarters"] == policy["known_quarters"] == 4
-        assert policy["reason"] == "at_or_above_rolling_mean"
+        assert policy["reason"] == "at_or_above_rolling_threshold"
+        del reloaded._price_history[quarter - 3600]
+        await tick(reloaded, 3)
+        assert recorder.async_add_executor_job.call_count == 1
+        # A later quarter may retry just the outstanding gap.
+        reloaded._backfill_quarter -= 1
+        await tick(reloaded)
+        await reloaded._price_history_task
+        assert recorder.async_add_executor_job.call_count == 2
+        assert recorder.async_add_executor_job.call_args.args[-1] == {quarter - 3600}
+        # An empty result must not trigger the same full scan every quarter.
+        del reloaded._price_history[quarter - 2700]
+        recorder.async_add_executor_job = AsyncMock(return_value={})
+        await reloaded._async_backfill_price_history(1)
+        await reloaded._async_backfill_price_history(1)
+        assert recorder.async_add_executor_job.call_count == 1
+        args = recorder.async_add_executor_job.call_args.args
+        assert args[-3].timestamp() == quarter - 2700 and args[-1] == {quarter - 2700}
+        del reloaded._price_history[quarter - 3600]
+        await reloaded._async_backfill_price_history(1)
+        assert recorder.async_add_executor_job.call_args.args[-1] == {quarter - 3600}
+        reloaded._missing_until[quarter - 2700] = 0
+        await reloaded._async_backfill_price_history(1)
+        assert recorder.async_add_executor_job.call_count == 3
+        assert recorder.async_add_executor_job.call_args.args[-1] == {quarter - 2700}
         assert not calls
     finally:
         if reloaded:
@@ -663,9 +764,21 @@ async def test_manual_restart_after_parked_stop_is_not_overridden(tmp_path, from
             hass.states.async_set("switch.ev_charger", "on")
             hass.states.async_set("sensor.hw_power", 11000, {"unit_of_measurement": "W"})
         await tick(c, 5)
-        assert c.control.price_charge is None
+        if from_home_assistant:
+            assert c.control.price_charge is None
+        else:
+            assert c.control.price_charge["return_only"]
         assert calls.count(("switch", "off")) == 1
         assert hass.states.get("switch.ev_charger").state == "on"
+        hass.states.async_set("binary_sensor.evse_plug", "off")
+        await tick(c, 2)
+        assert ("mode", "Smart") not in calls
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("binary_sensor.ev_charging", "off")
+        hass.states.async_set("sensor.hw_power", 4, {"unit_of_measurement": "W"})
+        await tick(c, 4)
+        assert calls.count(("mode", "Smart")) == (0 if from_home_assistant else 1)
+        assert c.control.price_charge is None
     finally:
         await close(hass, c)
 

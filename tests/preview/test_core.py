@@ -44,7 +44,7 @@ def test_limit_cap_and_optional_writer():
     capped = demand(VehicleConfig("v", "VW", "id3"), snapshot(range_km=400), 364, NOW)
     writable = demand(VehicleConfig("t", "Tesla", "tesla", limit_writer="number.limit"), snapshot(), 364, NOW)
     assert capped.effective_soc == 80 and capped.limited and capped.suggested_limit is None
-    assert writable.requested_soc == 91 and writable.effective_soc == 80 and writable.suggested_limit == 92
+    assert writable.requested_soc == 91 and writable.effective_soc == 80 and writable.suggested_limit is None
 
 
 def test_stale_soc_never_confirms_goal():

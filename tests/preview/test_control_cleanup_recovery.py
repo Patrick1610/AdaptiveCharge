@@ -261,12 +261,13 @@ async def test_real_service_timeout_with_late_manual_completion(tmp_path, monkey
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restore_pending", [False, True])
-async def test_completed_green_keeps_unresolved_vehicle_limit_obligation(tmp_path, restore_pending):
+async def test_completed_green_retires_legacy_vehicle_limit_without_writing(tmp_path, restore_pending):
     hass, c, v, calls = await controlled(tmp_path)
     try:
         change_profile(c, v, allow_limit_raise=True, maximum_soc=95)
-        await c.async_preview_action("set_target", v, {"target_range_km": 330})
+        from .test_control import legacy_limit
         await tick(c, 4)
+        c.control.limit = legacy_limit(c, v)
         assert c.control.limit is not None and c.control.owned_manual
         c.control.fault = "actuator_error:TimeoutError"
         c.control._cleanup_required = True
@@ -276,9 +277,7 @@ async def test_completed_green_keeps_unresolved_vehicle_limit_obligation(tmp_pat
             c.control.limit.update(restore_pending=True, restore_sent=datetime.now(timezone.utc).timestamp())
         await tick(c, 5)
         assert not c.control.owned_manual and c.control.pending is None
-        assert c._store_data()["control"]["cleanup_required"] is True
-        assert c.control.limit is not None
-        with pytest.raises(ValueError, match="finish_previous_cleanup_first"):
-            c.control.validate_start(v)
+        assert c.control.limit is None and c.control.limit_audit["retired_reason"]
+        assert not any(k == "limit" for k, _ in calls)
     finally:
         await close(hass, c)

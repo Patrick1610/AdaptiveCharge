@@ -49,9 +49,7 @@ De voertuigformulieren noemen de twee methoden **Actueel resterend bereik** en
 **Volbereik met SOH-correctie**. De selector vertaalt de bestaande opgeslagen
 waarden `tesla` en `id3`; er is geen profielmigratie of automatische bronwissel.
 Beide aanmaak- en wijzigingsformulieren leggen uit welke bereikbron, accu-energie
-en SOH bij de keuze horen. Optionele laadstart en limietbediening behouden hun
-bestaande voorwaarden. Laadplanning, doelstop, budget en actuatorcode veranderen
-in deze versie niet.
+en SOH bij de keuze horen. De voertuiglimiet is sinds 5.3.0b4 alleen leesbaar.
 
 Het native-helpervoorbeeld staat in `examples/id3-remaining-range.yaml`.
 Op 19 november is de bestaande `sensor.id3_estimated_range` via de publieke
@@ -70,7 +68,7 @@ dat de laadpaal dat commando heeft geweigerd. De bestaande, duurzaam vastgelegde
 intentie wacht daarom op de gewone modus-/vermogenterugmelding; er wordt geen
 extra positief commando verstuurd. De bestaande begrensde feedbackwachttijd,
 Stop, ontkoppeling, eigendom en energieplafonds blijven leidend. Timeouts van
-negatieve acties, laadpaal-On, voertuig-On en voertuiglimietacties behouden hun
+negatieve acties, laadpaal-On en voertuig-On behouden hun
 foutafhandeling. De extra wachtruimte geldt uitsluitend voor de modusintentie,
 die al een begrensde feedbackwachttijd heeft.
 
@@ -79,8 +77,7 @@ nog een zichtbare actuatorfout is. Een reeds bewaarde losse vlag uit oudere
 versies kan zonder actuatoractie worden afgerond na bevestigde Green, switch
 uit, een laadpaalrapport van maximaal tien minuten oud en vers onafhankelijk
 nulvermogen, uitsluitend bij dezelfde opdracht,
-aansluiting en configuratie. Een wachtende limietterugzetting blijft Start
-blokkeren. De fout en een expliciete Stop blijven bewaard; alleen een nieuwe
+aansluiting en configuratie. De fout en een expliciete Stop blijven bewaard; alleen een nieuwe
 expliciete Start kan nieuwe laadbevoegdheid geven. Dit verandert geen doel,
 energieallocatie, autolimiet of vermogensinstelling.
 
@@ -239,19 +236,25 @@ van de voorgaande 672 kwartieren. Het lopende kwartier telt pas mee nadat het is
 afgelopen. **0** schakelt de optie uit. AdaptiveCharge bewaart prijsgegevens van de
 ingestelde tariefbron over middernacht en herstarts heen. Na het laden van de
 integratie vult AdaptiveCharge ontbrekende kwartieren aan uit de vastgelegde
-prijsreeksen van diezelfde bron in Home Assistant Recorder. De laadpaalsensor toont
+prijsreeksen van diezelfde bron in Home Assistant Recorder. Bij ontbrekende
+kwartieren zoekt de integratie maximaal eenmaal per kwartier naar nieuwe gaten.
+Een al onderzocht gat komt pas na zes uur opnieuw aan de beurt. Liveprijzen
+vullen ontbrekende waarden onmiddellijk aan.
+Voor import gelden de oorspronkelijke prijsintervallen. Een opsplitsing voor de
+Zonnebonus bij zonsopkomst of zonsondergang verandert de importhistorie niet. De laadpaalsensor toont
 hoeveel kwartieren er bekend en nodig zijn. De eerste vergelijking is mogelijk
 zodra het hele prijsvenster bekend is. De bron moet kwartierprijzen
 publiceren. Een bestaande laadpaal neemt de instelling over zodra je de
 prijsconfiguratie opslaat.
 
 Met de hoofdschakelaar aan kan een aangesloten auto laden zodra de all-in prijs
-van het lopende kwartier strikt onder het gemiddelde ligt. De Enphase IQ EV
+van het lopende kwartier meer dan 10% onder het gemiddelde ligt. De Enphase IQ EV
 Charger krijgt standaard maximaal 6 A. Stel onder **Elektriciteitsprijs** de
 **Laadstroom bij voordelig tarief** in, van 6 t/m 16 A. Bestaande installaties
 zonder deze instelling krijgen bij de update ook 6 A. Bij een prijs die meer dan
-25% onder het gemiddelde ligt, vraagt AdaptiveCharge maximaal 16 A. Die grens
-ligt 25% van de absolute waarde onder het gemiddelde, ook bij een negatief gemiddelde. De paal
+30% onder het gemiddelde ligt, vraagt AdaptiveCharge maximaal 16 A. Beide
+grenzen trekken de korting af van het gemiddelde op basis van de absolute waarde.
+Bij precies 10% blijft de automatische start uit. Precies 30% geeft de lage stand. De paal
 moet de laadstroom via de Enphase-integratie kunnen regelen. De geldige instelling
 en grenzen van de paal begrenzen de gekozen stroom. De autolimiet en het ingestelde
 bereikdoel blijven gelijk. Een actieve vertrekopdracht heeft voorrang. Deze optie
@@ -275,6 +278,35 @@ kan dan pas bij herstel opnieuw op de kwartierprijs reageren.
 De laadpaalsensor toont de actuele prijs en het gemiddelde onder
 `rolling_price_policy`, samen met de 16 A-grens en de prijsafhankelijke stroomvraag.
 De laadstatus wordt op werkelijk vermogen gebaseerd.
+
+### Herstel, vermogen en bevestigen vanaf 5.3.0b4
+
+- Bij een vertraagde terugmelding van een geplande stop blijft de opdracht
+  geldig. Alleen als dezelfde aansluiting en opdracht nog actief zijn, de
+  schakelaar en ingestelde laadstatus uit staan en een verse onafhankelijke
+  meting na Stop minder dan 0,2 kW bewijst, kan die specifieke time-out vervallen.
+  Een mislukte start of een eigen Stop krijgt geen nieuw startrecht.
+- Na onverwacht herstarten van een geparkeerde prijsopdracht blijft alleen de
+  teruggave naar Slim over als AdaptiveCharge zelf Handmatig koos. Dat gebeurt
+  na bevestigd loskoppelen en onafhankelijke stilstand. Gebruikersbediening gaat voor.
+- Bij te hoog startvermogen volgt direct Stop. Na een korte piek binnen 30 seconden
+  is één nieuwe poging in een later voordelig kwartier mogelijk, na minimaal
+  één minuut en alleen na bevestigde stilstand en herstelde laadstroom. Herhaling
+  of aanhoudend te hoog vermogen blokkeert verder automatisch bijladen.
+- Na een minuut stabiel eigen Handmatig laden kan de planner de mediaan van drie
+  tot vijf onafhankelijke kW-metingen gebruiken. Er zit minstens 15 seconden
+  tussen metingen. De waarde kan het planningsvermogen alleen verlagen en
+  geldt voor dit voertuig en deze opdracht. Na herstart begint de meting
+  opnieuw. Beschikbare fasestromen van dezelfde HomeWizard zijn diagnostisch.
+- Boven 80% berekende doelstand vraagt Start om **Bevestig boven 80%** op
+  het voertuigapparaat in Home Assistant. Dit geldt ook bij een lagere autolimiet.
+  Bevestig binnen twee minuten. Een herhaalde Start volstaat niet. Doel,
+  auto, aansluiting en vertrek moeten gelijk blijven. Een verhoogd actief
+  doel dat bevestiging vereist toont `waiting_confirmation` en geeft één melding
+  in Home Assistant. Geef dan opnieuw
+  Start en bevestig. De bevestiging geldt alleen voor de opdracht en het
+  bevestigde doel. Automatische prijssturing behoudt de autolimiet.
+  Controleer en wijzig de limiet zo nodig zelf in de auto.
 
 Bij ingeschakeld laadpaalherstel blokkeert oude voertuigdata het afmaken van een
 bewaard energiebudget niet. Een apart ingestelde EVSE-vermogensbron kan ontbrekend
@@ -320,8 +352,9 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
   hetzelfde blok en dezelfde opdracht gelden.
   Na een herstart begint de wachttijd opnieuw. Eerdere pogingen blijven
   geteld en de herstelpoging vereist metingen van ná de herstart.
-- Automatisch hervatten na een HA-herstart is de standaard voor een bewaarde
-  opdracht met toekomstig vertrek en dezelfde aansluiting. Een oude kabeltimestamp
+- Automatisch hervatten na een HA-herstart is de standaard voor een bewaarde,
+  actieve opdracht op dezelfde aansluiting, ook na de ingestelde vertrektijd.
+  Een open laadtekort gaat vanaf de vertrektijd over op direct laden. Een oude kabeltimestamp
   is geen fout: de stabiele aansluitidentiteit heeft geen leeftijdslimiet.
   Als dezelfde eigen opdracht al fysiek in Manual doorlaadt, volstaan vers
   onafhankelijk positief vermogen en overeenstemmende Manual-terugmeldingen
@@ -347,15 +380,12 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
 - Bestaande native Master moet uit staan en native ACTIVE/SESSION/PENDING leeg;
   anders weigert de nieuwe uitvoerder overname. Hij schakelt de oude regeling niet
   zelf uit en overschrijft geen nieuwe externe opdracht.
-- Tesla kan alleen met expliciet ingeschakelde capability tijdelijk zijn limiet
-  verhogen; ID.3 blijft read-only. Herstellen uitsluitend bij eigen, ongewijzigde
-  limiet en dezelfde Tesla-bedieningsidentiteit, ook na ontkoppelen. Voor de eerste proef geldt maximaal 80%.
+- Beide voertuigtypen gebruiken de gerapporteerde autolimiet als bovengrens.
 - De laadstatussensor is aanvullend: fysieke rust wordt bewezen door schakelaar uit
   en vers onafhankelijk HomeWizard-vermogen onder 0,2 kW. Een ontbrekende binaire
   laadstatus blokkeert dat bewijs niet.
 - Het totale opdrachtplafond telt alle gemeten IQ-energie mee, ook Green. Veranderde
-  bedieningsbronnen worden geweigerd zolang de eigen laadactie of limietherstel
-  loopt. Bij onvoorziene bronuitval probeert alleen de vastgelegde oude bediening
+  bedieningsbronnen worden geweigerd zolang de eigen laadactie loopt. Bij onvoorziene bronuitval probeert alleen de vastgelegde oude bediening
   na maximaal 120 seconden ontbrekende terugmelding begrensd negatief af te ronden; een nieuwe externe opdracht gaat altijd voor.
 - Prijsuitval blokkeert laden niet. Bij ontbrekende, ongeldige of onvolledige
   prijzen plant de integratie één aaneengesloten blok tot vertrek, zonder de
@@ -397,10 +427,8 @@ worden pas na vergelijking met echte meetgegevens beoordeeld.
   herplant dezelfde opdracht naar één blok dat bij vertrek eindigt, met Green in
   de wachttijd. Een reeds begonnen fallbackblok blijft wel aaneengesloten; ook
   een materiële vertrekwijziging wordt opnieuw ingepland zonder nieuw budget.
-- Een slapende Tesla houdt zijn voertuiglimiet-herstelopdracht bewaard. Die
-  blokkeert geen Start van de ID.3 en blijft aan de oorspronkelijke Tesla-writer
-  gekoppeld. Een vervangen writer of onbevestigde terugmelding na een herstelwrite
-  wordt gemeld met de oorspronkelijke en geschreven limiet; nooit stil overschreven.
+- Voor oude tijdelijke limieten volgt alleen een waarschuwing met de laatst
+  bekende waarden. Ook na ontkoppelen of herstart schrijft de integratie geen limiet.
 - De native bronlisteners en timers herbeoordelen feedherstel zelfstandig; een
   aanvullende Codextaak voor prijsbewaking is niet nodig.
 

@@ -20,7 +20,7 @@
             },
             "data_description": {
               "rolling_price_hours": "Defaults to 168 hours (7 days). Use 0 to disable. The vehicle charge limit still applies.",
-              "rolling_reduced_amps": "Defaults to 6 A per phase. Applies when the price is below the average by up to 25%."
+              "rolling_reduced_amps": "Defaults to 6 A per phase. Applies at a discount over 10% and up to 30% of the absolute rolling mean."
             }
           },
           "charger_connections": {
@@ -110,7 +110,7 @@
             },
             "data_description": {
               "rolling_price_hours": "Defaults to 168 hours (7 days). Use 0 to disable. The vehicle charge limit still applies.",
-              "rolling_reduced_amps": "Defaults to 6 A per phase. Applies when the price is below the average by up to 25%."
+              "rolling_reduced_amps": "Defaults to 6 A per phase. Applies at a discount over 10% and up to 30% of the absolute rolling mean."
             }
           },
           "charger_connections": {
@@ -223,14 +223,11 @@
             "home_entity": "Vehicle at home",
             "soh_entity": "Battery health SOH (%) — full-range method",
             "measurement_time_entity": "Vehicle data measurement time",
-            "limit_writer_entity": "Charge-limit control (optional)",
             "target_entity": "External range target (optional, read only)",
             "departure_entity": "External departure (optional, read only)",
             "native_plan_entity": "Existing controller plan for comparison",
             "droop_pp": "Drop before topping up (percentage points)",
             "margin": "Charging-loss allowance (0.15 = 15%)",
-            "allow_limit_raise": "Allow temporary charge-limit increase",
-            "maximum_soc": "Maximum temporary charge limit (%)",
             "vehicle_charge_switch_entity": "Vehicle charging on/off (optional)",
             "planning_power_kw": "Maximum planning power (kW, 0 = charger)"
           },
@@ -240,7 +237,6 @@
             "battery_entity": "Select available energy at the current battery charge. Total battery capacity is a different quantity.",
             "soh_entity": "Only the full-range method applies this correction. Remaining range is not corrected for SOH a second time. Without an SOH source, the full-range method uses 100%.",
             "measurement_time_entity": "When the vehicle measured the data. HA reception time is not a substitute. Delayed data does not erase an existing bounded energy allowance.",
-            "limit_writer_entity": "Optional and available only with current remaining range. An owned temporary increase requires both this control and explicit permission.",
             "vehicle_charge_switch_entity": "Optional and available only with current remaining range. The control must actually start and stop charging through this vehicle.",
             "planning_power_kw": "Use 0 to follow the normal or safe capacity of the charger. A positive value only caps planning power."
           }
@@ -258,14 +254,11 @@
             "home_entity": "Vehicle at home",
             "soh_entity": "Battery health SOH (%) — full-range method",
             "measurement_time_entity": "Vehicle data measurement time",
-            "limit_writer_entity": "Charge-limit control (optional)",
             "target_entity": "External range target (optional, read only)",
             "departure_entity": "External departure (optional, read only)",
             "native_plan_entity": "Existing controller plan for comparison",
             "droop_pp": "Drop before topping up (percentage points)",
             "margin": "Charging-loss allowance (0.15 = 15%)",
-            "allow_limit_raise": "Allow temporary charge-limit increase",
-            "maximum_soc": "Maximum temporary charge limit (%)",
             "vehicle_charge_switch_entity": "Vehicle charging on/off (optional)",
             "planning_power_kw": "Maximum planning power (kW, 0 = charger)"
           },
@@ -276,7 +269,6 @@
             "battery_entity": "Select available energy at the current battery charge. Total battery capacity is a different quantity.",
             "soh_entity": "Only the full-range method applies this correction. Remaining range is not corrected for SOH a second time. Without an SOH source, the full-range method uses 100%.",
             "measurement_time_entity": "When the vehicle measured the data. HA reception time is not a substitute. Delayed data does not erase an existing bounded energy allowance.",
-            "limit_writer_entity": "Optional and available only with current remaining range. An owned temporary increase requires both this control and explicit permission.",
             "vehicle_charge_switch_entity": "Optional and available only with current remaining range. The control must actually start and stop charging through this vehicle.",
             "planning_power_kw": "Use 0 to follow the normal or safe capacity of the charger. A positive value only caps planning power."
           }
@@ -298,6 +290,7 @@
         "name": "Charge control",
         "state": {
           "idle": "No active request",
+          "waiting_confirmation": "Awaiting confirmation above 80%",
           "waiting_data": "Waiting for data",
           "watching": "Target monitoring",
           "charging": "Charging observed",
@@ -343,6 +336,9 @@
       }
     },
     "button": {
+      "confirm_above_80": {
+        "name": "Confirm above 80%"
+      },
       "start": {
         "name": "Start"
       },

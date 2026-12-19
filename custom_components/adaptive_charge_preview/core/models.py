@@ -59,7 +59,7 @@ class VehicleConfig:
     kind: str
     droop_pp: float = DEFAULT_DROOP_PP
     margin: float = DEFAULT_MARGIN
-    limit_writer: str | None = None
+    limit_writer: str | None = None  # Pre-b4 constructor compatibility only. No write authority.
 
     def __post_init__(self) -> None:
         if self.kind not in {"tesla", "id3"} or not self.vehicle_id:
@@ -214,8 +214,7 @@ def demand(config: VehicleConfig, snapshot: VehicleSnapshot, target: float, now:
     requested_soc = ceil(100 * target / full_range)
     if requested_soc > 100:
         requested_soc = 100
-    # A configured writer is only a capability. This read-only preview must
-    # not pretend that an unperformed limit raise has already succeeded.
+    # The observed vehicle limit is read-only.
     effective_soc = float(min(requested_soc, limit))
     limited = 100 * target / full_range > effective_soc + EPSILON_PP
     per_pp = energy / soc * (1 + config.margin)
@@ -225,11 +224,8 @@ def demand(config: VehicleConfig, snapshot: VehicleSnapshot, target: float, now:
     warnings = ([] if fresh else ["vehicle_measurement_stale_or_time_unknown"]) + (["vehicle_limit_caps_target"] if limited else [])
     if not coherent:
         warnings.append("vehicle_measurement_incoherent")
-    suggested = min(100.0, requested_soc + 1) if config.limit_writer and requested_soc > limit else None
-    if suggested is not None:
-        warnings.append("limit_raise_suggested_not_performed")
     # Both band and need are AC-kWh: the same loss margin is applied once.
-    return Demand(target, effective_soc, full_range, need, config.droop_pp * per_pp, min(times) if times else None, bool(fresh and reached), fresh, limited, suggested, float(requested_soc), tuple(warnings))
+    return Demand(target, effective_soc, full_range, need, config.droop_pp * per_pp, min(times) if times else None, bool(fresh and reached), fresh, limited, None, float(requested_soc), tuple(warnings))
 
 
 @dataclass(frozen=True)

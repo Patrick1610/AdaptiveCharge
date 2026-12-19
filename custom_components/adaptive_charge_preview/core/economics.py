@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, time
 from math import fsum, isfinite
 from zoneinfo import ZoneInfo
 
-from ..const import (DEFAULT_ROLLING_REDUCED_AMPS, EPSILON_KWH, MAX_HORIZON_SECONDS,
+from ..const import (DEFAULT_ROLLING_REDUCED_AMPS, START_DISCOUNT, FULL_DISCOUNT, EPSILON_KWH, MAX_HORIZON_SECONDS,
                      MAX_ROLLING_CHARGE_AMPS, MIN_ROLLING_CHARGE_AMPS, PRICE_QUARTER_SECONDS)
 from .models import Plan, Tariff, Window, finite
 from .planner import _short_gaps, _slots, deadline_fallback
@@ -99,27 +99,30 @@ def rolling_import_policy(live: dict[int, float], history: dict[int, float], now
     prices = [history[start] for start in previous if start in history]
     average = fsum(price / len(previous) for price in prices) if len(prices) == len(previous) else None
     current = live.get(quarter)
-    cheap = current is not None and average is not None and current < average - 1e-9
-    full_threshold = average - 0.25 * abs(average) if average is not None else None
+    start_threshold = average - START_DISCOUNT * abs(average) if average is not None else None
+    cheap = current is not None and start_threshold is not None and current < start_threshold - 1e-9
+    full_threshold = average - FULL_DISCOUNT * abs(average) if average is not None else None
     amps = MAX_ROLLING_CHARGE_AMPS if cheap and current < full_threshold - 1e-9 else reduced_amps if cheap else 0
     if current is None:
         reason = "current_quarter_price_missing"
     elif average is None:
         reason = "incomplete_rolling_price_history"
     else:
-        reason = "below_rolling_mean" if cheap else "at_or_above_rolling_mean"
+        reason = "below_rolling_threshold" if cheap else "at_or_above_rolling_threshold"
     return {
         "enabled": True,
         "hours": hours,
         "quarter_end": quarter + PRICE_QUARTER_SECONDS,
         "current_eur_kwh": current,
         "mean_eur_kwh": average,
+        "start_below_eur_kwh": start_threshold,
         "full_power_below_eur_kwh": full_threshold,
         "reduced_amps": reduced_amps,
         "requested_amps": amps,
         "known_quarters": len(prices),
         "required_quarters": len(previous),
-        "below_mean": cheap,
+        "below_mean": current is not None and average is not None and current < average - 1e-9,
+        "eligible": cheap,
         "reason": reason,
     }
 

@@ -730,8 +730,8 @@ async def test_invalid_pause_restore_preserves_independent_limit_obligation(tmp_
     try:
         sub=c.entry.subentries[v]
         object.__setattr__(sub,"data",MappingProxyType({**sub.data,"allow_limit_raise":True,"maximum_soc":90}))
-        await c.async_preview_action("set_target",v,{"target_range_km":350})
-        await tick(c)
+        from .test_control import legacy_limit
+        c.control.limit = legacy_limit(c, v)
         assert c.control.limit is not None
         stored=c.control.as_dict()
         stored["green_hold"]={"stage":"invalid"}
@@ -750,8 +750,8 @@ async def test_idle_pause_does_not_defer_a_terminal_requests_limit_restoration(t
     try:
         sub=c.entry.subentries[v]
         object.__setattr__(sub,"data",MappingProxyType({**sub.data,"allow_limit_raise":True,"maximum_soc":90}))
-        await c.async_preview_action("set_target",v,{"target_range_km":350})
-        await tick(c)
+        from .test_control import legacy_limit
+        c.control.limit = legacy_limit(c, v)
         assert c.control.limit is not None and not c.control.owned_manual
         c.sessions[v].stop("ended_before_manual")
         now=datetime.now(ZONE).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
@@ -760,8 +760,8 @@ async def test_idle_pause_does_not_defer_a_terminal_requests_limit_restoration(t
         hass.states.async_set("switch.ev_charger","on")
         hass.states.async_set("sensor.hw_power",3000,{"unit_of_measurement":"W"})
         await tick(c,4)
-        assert c.control.limit is None and c.control.limit_audit["restored"]
-        assert ("limit",80.0) in calls
+        assert c.control.limit is None and c.control.limit_audit["retired_reason"]
+        assert ("limit",80.0) not in calls
     finally:
         await close(hass,c)
 

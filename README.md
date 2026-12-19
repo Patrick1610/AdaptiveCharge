@@ -13,14 +13,21 @@ onder dat gemiddelde minus een instelbare centaftrek. Noodzakelijk deadline-lade
 houdt voorrang. Zie [economische planning](docs/ECONOMISCHE_PLANNING.md).
 
 Met [**Goedkoop laden zonder opdracht**](docs/CONTROL.md#goedkoop-laden-zonder-opdracht)
-kan een aangesloten auto automatisch laden als de all-in kwartierprijs onder het
-rollende gemiddelde ligt. Het standaardvenster is 168 uur (7 dagen). Een Enphase
-IQ EV Charger krijgt standaard maximaal 6 A, instelbaar onder **Elektriciteitsprijs**.
-Meer dan 25% onder het gemiddelde krijgt de paal maximaal 16 A. De hoofdschakelaar
-en autolimiet blijven gelden.
+laadt de auto standaard met 6 A per fase bij meer dan 10% korting ten opzichte
+van de voorgaande 168 uur (672 kwartieren). Boven 30% korting vraagt de paal
+maximaal 16 A. Bij een gemiddelde van 40 ct/kWh begint automatisch bijladen
+onder 36 ct/kWh en geldt vol vermogen onder 28 ct/kWh. Een actieve opdracht
+heeft voorrang. De hoofdschakelaar en autolimiet blijven gelden.
 
-Zonder bruikbare prijzen plant hij één aaneengesloten blok dat eindigt bij vertrek.
+**Boven 80%** vraagt Start een extra bevestiging. Druk binnen twee minuten bij
+dezelfde auto op **Bevestig boven 80%**. Controleer zelf de limiet in de auto.
+AdaptiveCharge leest de autolimiet en wijzigt die nooit. Ook bij een verhoogd
+doel tijdens het laden is Start plus bevestiging nodig als het meer dan 80% vraagt.
+
+Zonder bruikbare prijzen plant hij één aaneengesloten blok om het doel vóór vertrek te halen.
 Drie uur laden voor 06:15 begint dan om 03:15, zonder extra prijsplanreserve.
+Is het doel op de vertrektijd nog open, dan gaat dezelfde opdracht direct verder
+zolang de auto nog is aangesloten en de laadgrenzen het toelaten.
 Terugkerende prijzen herplannen dezelfde opdracht; de energieboekhouding blijft staan.
 
 Elke auto heeft een **Laadplanning**-sensor: de staat is de resterende geplande
@@ -52,7 +59,7 @@ dezelfde aansluiting uit. De maximale Manual-laadtijd geldt per opdracht.
 
 Voeg `Patrick1610/AdaptiveCharge` zo nodig toe als custom repository van het type
 **Integration**. Zet bij die repository **Show beta versions** aan, open opnieuw
-downloaden en kies expliciet `v5.3.0b3`. Met beta's ingeschakeld biedt HA Marketplace ook
+downloaden en kies expliciet `v5.3.0b4`. Met beta's ingeschakeld biedt HA Marketplace ook
 latere beta's aan; gebruik geen onbedoelde automatische upgrade.
 Home Assistant 2026.11.1 of nieuwer is vereist. Voeg vervolgens
 **AdaptiveCharge** toe onder Apparaten & diensten, met één hoofdinstantie
@@ -143,11 +150,9 @@ templatehelper die zijn laatst bekende waarde herstelt. Dit YAML-bestand bevat
 formulierwaarden voor helpers en wordt niet rechtstreeks als HA-package geladen.
 Een berekende waarde krijgt geen verzonnen voertuigmeettijd.
 
-De keuze verandert geen bestaande voertuigconfiguratie automatisch. Optionele
-voertuigbediening vereist passende HA-entiteiten en expliciete configuratie;
-tijdelijke limietverhoging en laden via de auto blijven alleen beschikbaar bij
-de berekening met actueel resterend bereik. De laadpaalbediening blijft Enphase.
-
+De keuze verandert geen bestaande voertuigconfiguratie automatisch. Laden starten
+via de auto blijft optioneel bij actueel resterend bereik. De laadpaalbediening
+blijft Enphase. De eerdere toestemming voor tijdelijke limietverhoging is vervallen.
 
 ## Ontwikkelen
 

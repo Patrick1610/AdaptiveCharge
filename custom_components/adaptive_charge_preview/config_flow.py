@@ -228,7 +228,7 @@ def charger_source_errors(hass: Any, data: dict[str, Any]) -> dict[str, str]:
 
 
 def vehicle_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
-    """Only a configured limit-writer capability can suggest a higher limit."""
+    """Select read-only vehicle measurements and an optional charging switch."""
     data = defaults or {}
     # Keep stored values stable: the visible choices describe input semantics.
     fields: dict[Any, Any] = {
@@ -243,13 +243,11 @@ def vehicle_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
     }
     for key, domains in {"soc_entity": ["sensor"], "battery_entity": ["sensor"], "range_entity": ["sensor"], "limit_entity": ["sensor", "number"], "cable_entity": ["binary_sensor"]}.items():
         fields[vol.Required(key, default=data.get(key, vol.UNDEFINED))] = entity(domains)
-    for key, domains in {"home_entity": ["binary_sensor", "device_tracker"], "soh_entity": ["sensor"], "measurement_time_entity": ["sensor"], "limit_writer_entity": ["number"], "target_entity": ["input_number", "number"], "departure_entity": ["input_datetime", "datetime"], "native_plan_entity": ["sensor"], "vehicle_charge_switch_entity": ["switch"]}.items():
+    for key, domains in {"home_entity": ["binary_sensor", "device_tracker"], "soh_entity": ["sensor"], "measurement_time_entity": ["sensor"], "target_entity": ["input_number", "number"], "departure_entity": ["input_datetime", "datetime"], "native_plan_entity": ["sensor"], "vehicle_charge_switch_entity": ["switch"]}.items():
         fields[vol.Optional(key)] = entity(domains)
     fields[vol.Required("droop_pp", default=data.get("droop_pp", 1))] = vol.All(vol.Coerce(float), vol.Range(min=0.1, max=10))
     fields[vol.Required("margin", default=data.get("margin", 0.15))] = vol.All(vol.Coerce(float), vol.Range(min=0, max=0.5))
     fields[vol.Required("planning_power_kw", default=data.get("planning_power_kw", 0))] = PlanningPowerSelector(selector.NumberSelectorConfig(min=0, max=22, step=0.1, mode=selector.NumberSelectorMode.BOX))
-    fields[vol.Required("allow_limit_raise", default=data.get("allow_limit_raise", False))] = bool
-    fields[vol.Required("maximum_soc", default=data.get("maximum_soc", 100))] = vol.All(vol.Coerce(float), vol.Range(min=1, max=100))
     return vol.Schema(fields)
 
 

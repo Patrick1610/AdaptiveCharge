@@ -174,6 +174,7 @@ def test_vehicle_planning_power_is_editable_in_real_ha_form():
     assert expected.items() <= field["selector"]["number"].items()
     assert field["description"]["suggested_value"] == 5.5
     data = dict(next(iter(entry().subentries.values())).data)
+    data.pop("limit_writer_entity")
     for value in (0, 1, 5.5, 22):
         assert vehicle_schema()({**data, "planning_power_kw": value})["planning_power_kw"] == value
 

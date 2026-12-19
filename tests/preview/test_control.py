@@ -356,7 +356,7 @@ async def test_settle_guard_waits_before_single_active_override(tmp_path,monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plan_reason", [None, "departure_urgency", "unpriced_deadline_fallback"])
+@pytest.mark.parametrize("plan_reason", [None, "direct_request", "departure_urgency", "unpriced_deadline_fallback"])
 async def test_urgent_start_only_waits_30_seconds_for_autonomous_charging(tmp_path, monkeypatch, plan_reason):
     monkeypatch.setattr("custom_components.adaptive_charge_preview.control.START_SETTLE_SECONDS", 120)
     hass, c, vehicle, calls = await controlled(tmp_path)
@@ -366,7 +366,7 @@ async def test_urgent_start_only_waits_30_seconds_for_autonomous_charging(tmp_pa
             if plan_reason == "departure_urgency":
                 object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "price_entity": "sensor.prices"}))
                 hass.states.async_set("sensor.prices", 0.25, {"data": [{"time": now - 60, "end": now + 900, "price": 0.25}]})
-            due = datetime.fromtimestamp(now + 600, timezone.utc).isoformat()
+            due = datetime.fromtimestamp(now if plan_reason == "direct_request" else now + 600, timezone.utc).isoformat()
             await c.async_preview_action("start", vehicle, {"target_range_km": 250, "departure": due})
         result = await tick(c, 2)
         if plan_reason:
@@ -531,63 +531,120 @@ def change_profile(c,v,**values):
     object.__setattr__(sub,"data",MappingProxyType({**sub.data,**values}))
 
 
+def legacy_limit(c, vehicle):
+    """Simulate a persisted pre-b4 limit, never create it via a live writer."""
+    writer = "number.tesla_limit"
+    return {"entity_id": writer, "vehicle_id": vehicle, "original": 80.0, "written": 84.0,
+            "sent": datetime.now(timezone.utc).timestamp(), "pending": False,
+            "vehicle_binding": {"kind": "tesla", "limit_writer_entity": writer},
+            "writer_identity": [writer], "connection_id": c.sessions[vehicle].connection_id}
+
+
 @pytest.mark.asyncio
-async def test_optional_tesla_limit_raise_and_owned_restore_are_read_back(tmp_path):
-    hass,c,v,calls=await controlled(tmp_path)
+async def test_confirmation_does_not_change_car_limit_or_reset_energy(tmp_path):
+    hass, c, v, calls = await controlled(tmp_path)
     try:
-        change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action("set_target",v,{"target_range_km":330})
-        await tick(c,3)
-        assert calls[:3]==[("limit",84.0),("mode","Manual"),("switch","on")]
-        assert hass.states.get("number.tesla_limit").state=="84.0"
-        assert c.sessions[v].anchor_meter==100 and c.sessions[v].anchor_need>24.15
+        change_profile(c, v, allow_limit_raise=True, maximum_soc=95)
+        await tick(c, 3)
+        origin = c.sessions[v].origin_meter
+        generation = c.generation
+        with pytest.raises(ValueError, match="83%"):
+            await c.async_preview_action("start", v, {"target_range_km": 330})
+        assert c.generation == generation and c.target(c.profile(v)) == 250
+        await c.async_preview_action("confirm_above_80", v, {})
+        row = (await tick(c, 3))["vehicles"][v]
+        assert c.sessions[v].origin_meter == origin and c.generation == generation + 1
+        assert row["demand"]["effective_soc"] == 80 and row["demand"]["limited"]
+        assert hass.states.get("number.tesla_limit").state == "80"
+        assert not row.get("confirmation_required")
         await c.async_control_stop(v)
-        await tick(c,5)
-        assert calls[-3:]==[("switch","off"),("mode","Green"),("limit",80.0)]
-        assert hass.states.get("number.tesla_limit").state=="80.0"
-        assert c.control.limit is None
+        await tick(c, 5)
+        assert not any(action == "limit" for action, _ in calls)
     finally:
-        await close(hass,c)
+        await close(hass, c)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("maximum",[80,95])
-async def test_limit_ceiling_and_user_override_are_not_overwritten(tmp_path,maximum):
-    hass,c,v,calls=await controlled(tmp_path)
+@pytest.mark.parametrize("maximum", [80, 95])
+async def test_active_target_edit_requires_confirmation_even_with_legacy_opt_in(tmp_path, maximum):
+    hass, c, v, calls = await controlled(tmp_path)
     try:
-        change_profile(c,v,allow_limit_raise=True,maximum_soc=maximum)
-        await c.async_preview_action("set_target",v,{"target_range_km":330})
-        await tick(c,3)
-        if maximum==80:
-            assert not any(call[0]=="limit" for call in calls)
+        notices = []
+        async def record(call):
+            notices.append((call.service, call.data))
+        for service in ("create", "dismiss"):
+            hass.services.async_register("persistent_notification", service, record)
+        change_profile(c, v, allow_limit_raise=True, maximum_soc=maximum)
+        await c.async_preview_action("set_target", v, {"target_range_km": 330})
+        row = (await tick(c, 3))["vehicles"][v]
+        assert row["confirmation_required"] and not row["eligible_for_boost"]
+        hass.states.async_set("number.tesla_limit", 82, {"unit_of_measurement": "%"})
+        await tick(c, 4)
+        assert not calls and hass.states.get("number.tesla_limit").state == "82"
+        await hass.async_block_till_done()
+        assert len(notices) == 1 and c.profiles[v]["name"] in notices[0][1]["title"]
+        assert "330 km" in notices[0][1]["message"] and "Bevestig boven 80%" in notices[0][1]["message"]
+        await c.async_preview_action("set_target", v, {"target_range_km": 280})
+        await tick(c, 2)
+        await hass.async_block_till_done()
+        assert [action for action, _ in notices] == ["create", "dismiss"]
+        assert notices[0][1]["notification_id"] == notices[1][1]["notification_id"]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["expired", "attachment", "stop", "edit", "again"])
+async def test_high_start_fails_closed_on_change_or_double_start(tmp_path, change):
+    hass, c, v, calls = await controlled(tmp_path)
+    try:
+        await c.async_preview_action("start", v, {"target_range_km": 320})
+        with pytest.raises(ValueError, match="81%"):
+            await c.async_preview_action("start", v, {"target_range_km": 321})
+        if change == "expired":
+            c._confirmation["at"] -= 121
+        elif change == "attachment":
+            hass.states.async_set("sensor.connection", "replacement")
+        elif change == "stop":
+            await c.async_preview_action("stop", v, {})
+        elif change == "edit":
+            await c.async_preview_action("set_target", v, {"target_range_km": 200})
         else:
-            hass.states.async_set("number.tesla_limit",82,{"unit_of_measurement":"%"})
-            await tick(c)
-            assert c.control.limit is None and c.control.grant["limit_overridden"]
-        await c.async_control_stop(v)
-        await tick(c,4)
-        assert ("limit",80.0) not in calls
-        assert hass.states.get("number.tesla_limit").state==("80" if maximum==80 else "82")
+            with pytest.raises(ValueError, match="81%"):
+                await c.async_preview_action("start", v, {"target_range_km": 321})
+            assert not calls and c.target(c.profile(v)) == 320
+            return
+        with pytest.raises(ValueError):
+            await c.async_preview_action("confirm_above_80", v, {})
+        assert not calls
     finally:
-        await close(hass,c)
+        await close(hass, c)
 
 
 @pytest.mark.asyncio
-async def test_no_manual_before_limit_raise_readback(tmp_path):
-    hass,c,v,calls=await controlled(tmp_path)
+async def test_confirmed_target_survives_reload_but_cannot_authorise_later_raise(tmp_path):
+    from custom_components.adaptive_charge_preview.control import ChargerControl
+    hass, c, v, calls = await controlled(tmp_path, ai=True, cable_identity=True)
     try:
-        change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action("set_target",v,{"target_range_km":330})
-        async def ignored(call):
-            calls.append(("limit",call.data["value"]))
-        hass.services.async_register("number","set_value",ignored)
-        await tick(c,3)
-        assert calls==[("limit",84.0)]
-        c.control.limit["sent"]-=FEEDBACK_TIMEOUT+1
-        await tick(c,2)
-        assert c.control.fault=="limit_readback_timeout" and calls==[("limit",84.0)]
+        hass.states.async_set("number.tesla_limit", 95, {"unit_of_measurement":"%"})
+        with pytest.raises(ValueError, match="83%"):
+            await c.async_preview_action("start", v, {"target_range_km": 330})
+        # Recomputed 84% instead of 83%, still exactly the same high-range order.
+        hass.states.async_set("sensor.tesla_range", 198, {"unit_of_measurement": "km"})
+        await c.async_preview_action("confirm_above_80", v, {})
+        saved = c.control.as_dict()
+        restored = ChargerControl(c)
+        restored.restore(saved)
+        assert restored.grant["confirmed_target_km"] == 330
+        await tick(c, 4)
+        assert calls.count(("switch", "on")) == 1
+        await c.async_preview_action("set_target", v, {"target_range_km": 350})
+        row = (await tick(c, 4))["vehicles"][v]
+        assert row["confirmation_required"] and calls[-1] == ("switch", "off")
+        assert "confirmed_target_km" not in c.control.grant
+        assert not any(action == "limit" for action, _ in calls)
     finally:
-        await close(hass,c)
+        await close(hass, c)
 
 
 @pytest.mark.asyncio
@@ -740,20 +797,20 @@ async def test_caps_still_run_when_binding_verification_is_unavailable(tmp_path)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('disconnect',['unplug','swap'])
-async def test_limit_restore_targets_original_tesla_after_connection_ends(tmp_path,disconnect):
+async def test_limit_retired_without_write_after_connection_ends(tmp_path,disconnect):
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
-        assert calls[0]==('limit',84.0)
+        c.control.limit = legacy_limit(c, v)
+        assert ('switch','on') in calls
         if disconnect=='unplug':
             hass.states.async_set('binary_sensor.evse_plug','off')
         else:
             hass.states.async_set('sensor.connection','different-car-connection')
         await tick(c,6)
         assert c.sessions[v].terminal and c.control.limit is None
-        assert calls[-1]==('limit',80.0) and c.control.limit_audit['restored']
+        assert not any(k == 'limit' for k, _ in calls) and c.control.limit_audit['retired_reason']
     finally:
         await close(hass,c)
 
@@ -877,13 +934,13 @@ async def test_unplug_with_cleared_connection_token_finishes_negative_obligation
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         hass.states.async_set('binary_sensor.evse_plug','off')
         hass.states.async_set('sensor.connection','unavailable')
         await tick(c,7)
         assert c.sessions[v].terminal and not c.control.owned_manual and c.control.limit is None
-        assert calls[-3:]==[('switch','off'),('mode','Green'),('limit',80.0)]
+        assert calls[-2:]==[('switch','off'),('mode','Green')]
     finally:
         await close(hass,c)
 
@@ -906,17 +963,17 @@ async def test_single_missing_legacy_report_recovers_without_service_cycle(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_external_charger_mode_still_restores_own_vehicle_limit(tmp_path):
+async def test_external_charger_mode_retires_legacy_vehicle_limit(tmp_path):
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         await hass.services.async_call('select','select_option',{'entity_id':'select.ev_mode','option':'Green'},blocking=True,context=Context(user_id='user'))
         await hass.async_block_till_done()
         before=len(calls)
         await tick(c,3)
-        assert calls[before:]==[('limit',80.0)] and c.control.limit is None
+        assert calls[before:]==[] and c.control.limit is None
         assert not c.control.owned_manual and c.control.fault=='external_mode_command_requires_new_start'
         assert not c.sessions[v].terminal
     finally:
@@ -947,8 +1004,8 @@ async def test_changed_limit_writer_identity_is_audited_not_a_permanent_lock(tmp
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         c.control.limit['writer_identity']=['former-registration']
         notices=[]
         async def notify(call): notices.append(call.data['message'])
@@ -956,7 +1013,7 @@ async def test_changed_limit_writer_identity_is_audited_not_a_permanent_lock(tmp
         await c.async_control_stop(v)
         await tick(c,4)
         assert not c.control.owned_manual and c.control.limit is None
-        assert c.control.limit_audit['retired_reason']=='writer_identity_changed'
+        assert c.control.limit_audit['retired_reason']=='automatic_vehicle_limit_control_removed'
         assert any('number.tesla_limit' in message and '80.0%' in message and '84.0%' in message for message in notices)
         assert not c.control.binding_change_blocked({**c.entry.data,'charger_switch_entity':'switch.other'})
         assert c.control.validate_start(v) is not None
@@ -966,12 +1023,12 @@ async def test_changed_limit_writer_identity_is_audited_not_a_permanent_lock(tmp
 
 
 @pytest.mark.asyncio
-async def test_sleeping_tesla_limit_obligation_is_retained_without_writes(tmp_path):
+async def test_sleeping_tesla_limit_obligation_is_retired_without_writes(tmp_path):
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         await c.async_control_stop(v)
         hass.states.async_set('number.tesla_limit','unavailable',{'unit_of_measurement':'%'})
         await tick(c,4)
@@ -981,7 +1038,7 @@ async def test_sleeping_tesla_limit_obligation_is_retained_without_writes(tmp_pa
         assert c.control.limit==obligation and c.store.async_save.call_count==before
         hass.states.async_set('number.tesla_limit',84,{'unit_of_measurement':'%'})
         await tick(c,2)
-        assert c.control.limit is None and calls[-1]==('limit',80.0)
+        assert c.control.limit is None and not any(k == 'limit' for k, _ in calls)
     finally:
         await close(hass,c)
 
@@ -1045,8 +1102,8 @@ async def test_dormant_tesla_limit_does_not_block_id3_and_keeps_writer_identity(
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         await c.async_control_stop(v)
         hass.states.async_set('number.tesla_limit','unavailable',{'unit_of_measurement':'%'})
         await tick(c,4)
@@ -1061,10 +1118,10 @@ async def test_dormant_tesla_limit_does_not_block_id3_and_keeps_writer_identity(
         await c.async_preview_action('start',other,{'target_range_km':250,'departure':'now'})
         await tick(c,2)
         assert c.control.owns(other) and c.control.owned_manual and c.control.limit is None
-        assert len(c.control.dormant_limits)==1
+        assert not c.control.dormant_limits and c.control.limit_audit['vehicle_id'] == v
         from custom_components.adaptive_charge_preview.control import ChargerControl
         restored=ChargerControl(c); restored.restore(c.control.as_dict())
-        assert restored.enabled and restored.dormant_limits[0]['vehicle_id']==v
+        assert restored.enabled and restored.limit_audit['vehicle_id']==v
         before=len(calls)
         if return_path=='wakeup':
             hass.states.async_set('number.tesla_limit',84,{'unit_of_measurement':'%'})
@@ -1073,7 +1130,7 @@ async def test_dormant_tesla_limit_does_not_block_id3_and_keeps_writer_identity(
             await hass.async_block_till_done()
         await tick(c,3)
         assert not c.control.dormant_limits and c.control.owns(other) and c.control.owned_manual
-        assert calls[before:]==[('limit',80.0 if return_path=='wakeup' else 82)]
+        assert calls[before:] == ([] if return_path=='wakeup' else [('limit', 82)])
     finally:
         await close(hass,c)
 
@@ -1171,8 +1228,8 @@ async def test_limit_retirement_notice_is_not_consumed_by_a_sleeping_reload(tmp_
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         await c.async_control_stop(v)
         hass.states.async_set('number.tesla_limit','unavailable',{'unit_of_measurement':'%'})
         await tick(c,4)
@@ -1180,8 +1237,8 @@ async def test_limit_retirement_notice_is_not_consumed_by_a_sleeping_reload(tmp_
         async def notify(call): notices.append(call.data['message'])
         hass.services.async_register('persistent_notification','create',notify)
         await c.control.prepare_unload()
-        assert notices==[] and c.control.limit is not None
-        c.control.limit['writer_identity']=['changed-registration']
+        assert notices==[] and c.control.limit is None
+        c.control.limit = legacy_limit(c, v)
         await c.control.restore_limit()
         assert len(notices)==1 and '84.0%' in notices[0] and '80.0%' in notices[0]
         assert c.control.limit is None
@@ -1243,8 +1300,7 @@ async def test_invalid_limit_authority_never_restores_a_writer(tmp_path,malforma
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
-        await tick(c)
+        c.control.limit = legacy_limit(c, v)
         data=c.control.as_dict()
         if malformation=='dormant_not_list': data['dormant_limits']={}
         elif malformation=='too_many': data['dormant_limits']=[deepcopy(data['limit']) for _ in range(33)]
@@ -1253,7 +1309,7 @@ async def test_invalid_limit_authority_never_restores_a_writer(tmp_path,malforma
         else: data['limit']['vehicle_id']='wrong-car'
         restored=ChargerControl(c); restored.restore(data)
         assert not restored.enabled and not restored.grant and restored.fault
-        assert calls==[('limit',84.0)]
+        assert not calls
     finally:
         await close(hass,c)
 
@@ -1264,12 +1320,12 @@ async def test_dormant_limit_wakeup_runs_through_real_source_listener_and_refres
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         await c.async_control_stop(v)
         hass.states.async_set('number.tesla_limit','unavailable',{'unit_of_measurement':'%'})
         await tick(c,4)
-        c.control.dormant_limits.append(c.control.limit)
+        c.control.dormant_limits.append(legacy_limit(c, v))
         c.control.limit,c.control.grant,c.control.enabled=None,None,False
         c.async_request_refresh=PreviewCoordinator.async_request_refresh.__get__(c)
         hass.states.async_set('number.tesla_limit',84,{'unit_of_measurement':'%'})
@@ -1277,24 +1333,24 @@ async def test_dormant_limit_wakeup_runs_through_real_source_listener_and_refres
         await asyncio.sleep(10.2)  # Exercise the real HA debouncer, not a manually ticked executor.
         await hass.async_block_till_done()
         assert c.data is not None and not c.control.dormant_limits
-        assert calls[-1]==('limit',80.0) and not c.control.owned_manual
+        assert not any(k == 'limit' for k, _ in calls) and not c.control.owned_manual
     finally:
         await close(hass,c)
 
 
 @pytest.mark.asyncio
-async def test_external_mode_then_reload_restores_vehicle_limit_without_charger_cleanup(tmp_path):
+async def test_external_mode_then_reload_retires_vehicle_limit_without_charger_cleanup(tmp_path):
     hass,c,v,calls=await controlled(tmp_path)
     try:
         change_profile(c,v,allow_limit_raise=True,maximum_soc=95)
-        await c.async_preview_action('set_target',v,{'target_range_km':330})
         await tick(c,3)
+        c.control.limit = legacy_limit(c, v)
         await hass.services.async_call('select','select_option',{'entity_id':'select.ev_mode','option':'Green'},blocking=True,context=Context(user_id='user'))
         await hass.async_block_till_done()
         before=len(calls)
         await c.control.prepare_unload()
-        assert c.control.limit is None and calls[before:]==[('limit',80.0)]
-        assert c.control.limit_audit.get('restored') is True
+        assert c.control.limit is None and calls[before:]==[]
+        assert c.control.limit_audit['retired_reason'] == 'automatic_vehicle_limit_control_removed'
     finally:
         await close(hass,c)
 

@@ -16,6 +16,97 @@ from custom_components.adaptive_charge_preview.core.models import Tariff
 from .test_control import close, controlled, fast_feedback, tick
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", [60, 143])
+async def test_late_off_releases_same_request_for_next_block(tmp_path, delay):
+    hass, c, v, calls = await controlled(tmp_path, ai=True, cable_identity=True)
+    try:
+        await tick(c, 4)
+        request = c.sessions[v]
+        identity = (request.generation, request.connection_id, request.origin_meter)
+
+        async def delayed_off(call):
+            calls.append(("switch", "off"))
+            hass.states.async_set("sensor.hw_power", 6, {"unit_of_measurement": "W"})
+
+        hass.services.async_register("switch", "turn_off", delayed_off)
+        narrow_request(c, v)
+        set_meter(hass, 102)
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "price_entity": "sensor.price"}))
+        t = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        def block(cheap):
+            hass.states.async_set("sensor.price", .1 if cheap else .9, {"data": [
+                {"time": t + 900*i, "price": (.1 if i < 12 else .9) if cheap else (.9 if i < 3 else .12)}
+                for i in range(24)]})
+        block(False)
+        await tick(c)
+        assert c.control.pending["kind"] == "stop"
+        c.control.pending["sent"] -= delay
+        await tick(c)
+        if delay > 120:
+            assert c.control.fault == "actuator_feedback_timeout"
+            hass.states.async_set("switch.ev_charger", "off")
+            await tick(c)
+            assert c.control.fault and c.control.pending["kind"] == "stop"
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("binary_sensor.ev_charging", "off")
+        hass.states.async_set("sensor.hw_power", 5.7, {"unit_of_measurement": "W"})
+        await tick(c, 4)
+        assert not c.control.fault and c.control.status == "smart_confirmed"
+        assert calls.count(("switch", "on")) == 1
+        block(True)
+        await tick(c, 5)
+        assert calls.count(("switch", "on")) == 2
+        assert identity == (request.generation, request.connection_id, request.origin_meter)
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_manual_rate_learning_is_scoped_bounded_and_independent(tmp_path):
+    hass, c, v, calls = await controlled(tmp_path, ai=True, cable_identity=True)
+    try:
+        await tick(c, 4)
+        now = datetime.now(timezone.utc).timestamp()
+        c.control.grant["manual_since"] = now - 200
+        for offset, kw in [(90, 7.1), (90, 3.2), (60, 7.2), (30, 11)]:
+            c._sample_delivery(v, {"received_at":now-offset, "kw":kw}, now)
+        capacity = c._capacity(v, c.profile(v))
+        assert capacity["sample_count"] == 3 and c.planning_power(v) == 7.2
+        assert c._capacity(v, {**c.profile(v), "planning_power_kw": 5})["power_kw"] == 5
+        await c.async_preview_action("start", v, {})
+        assert c.planning_power(v) == 11
+        assert calls.count(("switch", "on")) == 1
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_phase_feedback_uses_only_the_selected_power_meter(tmp_path):
+    from homeassistant.helpers import device_registry as dr, entity_registry as er
+    from custom_components.adaptive_charge_preview.sources import charger_phase_currents
+    hass, c, _, calls = await controlled(tmp_path, ai=True)
+    try:
+        hass.config_entries._entries[c.entry.entry_id] = c.entry
+        registry = er.async_get(hass)
+        for label in ("charger", "house"):
+            device = dr.async_get(hass).async_get_or_create(config_entry_id=c.entry.entry_id,
+                                                            identifiers={("homewizard", label)})
+            for field, value in (("power", 7100), ("current_phase_1", 15),
+                                 ("current_phase_2", 0), ("current_phase_3", 15.4)):
+                item = registry.async_get_or_create("sensor", "homewizard", label + field,
+                        suggested_object_id=label + "_" + field, device_id=device.id, translation_key=field)
+                hass.states.async_set(item.entity_id, value, {"unit_of_measurement": "A" if field != "power" else "W"})
+        now = datetime.now(timezone.utc).timestamp()
+        assert charger_phase_currents(hass, "sensor.charger_power", now) == [15, 0, 15.4]
+        assert charger_phase_currents(hass, "sensor.charger_power", now + 600) is None
+        hass.states.async_set("sensor.charger_current_phase_2", "unavailable")
+        assert charger_phase_currents(hass, "sensor.charger_power", now) is None
+        assert not calls
+    finally:
+        await close(hass, c)
+
+
 def set_meter(hass, kwh):
     hass.states.async_set("sensor.iq_energy", kwh, {"unit_of_measurement": "kWh"})
 

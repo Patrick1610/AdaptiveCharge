@@ -13,7 +13,7 @@ from .entity import PreviewEntity
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     """Use real entities so dashboard actions need no templated vehicle IDs."""
     for vehicle_id in entry.runtime_data.profiles:
-        async_add_entities([CommandButton(entry.runtime_data, vehicle_id, action) for action in ("start", "stop")], config_subentry_id=vehicle_id)
+        async_add_entities([CommandButton(entry.runtime_data, vehicle_id, action) for action in ("start", "confirm_above_80", "stop")], config_subentry_id=vehicle_id)
 
 
 class CommandButton(PreviewEntity, ButtonEntity):
@@ -22,7 +22,7 @@ class CommandButton(PreviewEntity, ButtonEntity):
     def __init__(self, coordinator: PreviewCoordinator, vehicle_id: str, action: str) -> None:
         super().__init__(coordinator, action, vehicle_id)
         self.action = action
-        self._attr_icon = "mdi:play-circle" if action == "start" else "mdi:stop-circle"
+        self._attr_icon = {"start": "mdi:play-circle", "confirm_above_80": "mdi:check-decagram", "stop": "mdi:stop-circle"}[action]
 
     async def async_press(self) -> None:
         """Persist the command before any positive or negative hardware effect."""

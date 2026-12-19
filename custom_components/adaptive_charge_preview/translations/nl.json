@@ -20,7 +20,7 @@
             },
             "data_description": {
               "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden.",
-              "rolling_reduced_amps": "Standaard 6 A per fase. Geldt bij een prijs onder het gemiddelde die maximaal 25% voordeliger is."
+              "rolling_reduced_amps": "Standaard 6 A per fase. Bij meer dan 10% tot en met 30% korting op het rollend gemiddelde."
             }
           },
           "charger_connections": {
@@ -110,7 +110,7 @@
             },
             "data_description": {
               "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden.",
-              "rolling_reduced_amps": "Standaard 6 A per fase. Geldt bij een prijs onder het gemiddelde die maximaal 25% voordeliger is."
+              "rolling_reduced_amps": "Standaard 6 A per fase. Bij meer dan 10% tot en met 30% korting op het rollend gemiddelde."
             }
           },
           "charger_connections": {
@@ -223,14 +223,11 @@
             "home_entity": "Auto thuis",
             "soh_entity": "Accugezondheid SOH (%) — bij volbereik",
             "measurement_time_entity": "Bronmeettijd van de voertuiggegevens",
-            "limit_writer_entity": "Bediening laadlimiet (optioneel)",
             "target_entity": "Extern bereikdoel (optioneel, alleen lezen)",
             "departure_entity": "Extern vertrekmoment (optioneel, alleen lezen)",
             "native_plan_entity": "Planning van bestaande regeling ter vergelijking",
             "droop_pp": "Terugval voor bijladen (procentpunten)",
             "margin": "Opslag voor laadverlies (0,15 = 15%)",
-            "allow_limit_raise": "Tijdelijke laadlimietverhoging toestaan",
-            "maximum_soc": "Bovengrens tijdelijke laadlimietverhoging (%)",
             "vehicle_charge_switch_entity": "Laden via de auto aan/uit (optioneel)",
             "planning_power_kw": "Maximaal laadvermogen voor planning (kW, 0 = laadpaal)"
           },
@@ -240,7 +237,6 @@
             "battery_entity": "Gebruik de beschikbare energie bij de huidige acculading. De totale accucapaciteit is een andere grootheid.",
             "soh_entity": "Alleen de volbereikmethode gebruikt deze correctie. Bij resterend bereik wordt SOH niet nogmaals toegepast. Zonder SOH-bron gebruikt de volbereikmethode 100%.",
             "measurement_time_entity": "Het meetmoment in de auto. Het moment waarop HA de gegevens ontvangt is geen vervanging. Vertraagde gegevens wissen een bestaand begrensd energiebudget niet.",
-            "limit_writer_entity": "Optioneel en uitsluitend bij actueel resterend bereik. Alleen met deze bediening én toestemming kan een eigen tijdelijke limietverhoging worden uitgevoerd.",
             "vehicle_charge_switch_entity": "Optioneel en uitsluitend bij actueel resterend bereik. De bediening moet daadwerkelijk laden via deze auto starten en stoppen.",
             "planning_power_kw": "Laat 0 staan om het normale of veilige vermogen van de laadpaal te volgen. Een positieve waarde begrenst alleen het rekenvermogen."
           }
@@ -258,14 +254,11 @@
             "home_entity": "Auto thuis",
             "soh_entity": "Accugezondheid SOH (%) — bij volbereik",
             "measurement_time_entity": "Bronmeettijd van de voertuiggegevens",
-            "limit_writer_entity": "Bediening laadlimiet (optioneel)",
             "target_entity": "Extern bereikdoel (optioneel, alleen lezen)",
             "departure_entity": "Extern vertrekmoment (optioneel, alleen lezen)",
             "native_plan_entity": "Planning van bestaande regeling ter vergelijking",
             "droop_pp": "Terugval voor bijladen (procentpunten)",
             "margin": "Opslag voor laadverlies (0,15 = 15%)",
-            "allow_limit_raise": "Tijdelijke laadlimietverhoging toestaan",
-            "maximum_soc": "Bovengrens tijdelijke laadlimietverhoging (%)",
             "vehicle_charge_switch_entity": "Laden via de auto aan/uit (optioneel)",
             "planning_power_kw": "Maximaal laadvermogen voor planning (kW, 0 = laadpaal)"
           },
@@ -276,7 +269,6 @@
             "battery_entity": "Gebruik de beschikbare energie bij de huidige acculading. De totale accucapaciteit is een andere grootheid.",
             "soh_entity": "Alleen de volbereikmethode gebruikt deze correctie. Bij resterend bereik wordt SOH niet nogmaals toegepast. Zonder SOH-bron gebruikt de volbereikmethode 100%.",
             "measurement_time_entity": "Het meetmoment in de auto. Het moment waarop HA de gegevens ontvangt is geen vervanging. Vertraagde gegevens wissen een bestaand begrensd energiebudget niet.",
-            "limit_writer_entity": "Optioneel en uitsluitend bij actueel resterend bereik. Alleen met deze bediening én toestemming kan een eigen tijdelijke limietverhoging worden uitgevoerd.",
             "vehicle_charge_switch_entity": "Optioneel en uitsluitend bij actueel resterend bereik. De bediening moet daadwerkelijk laden via deze auto starten en stoppen.",
             "planning_power_kw": "Laat 0 staan om het normale of veilige vermogen van de laadpaal te volgen. Een positieve waarde begrenst alleen het rekenvermogen."
           }
@@ -298,6 +290,7 @@
         "name": "Laadregeling",
         "state": {
           "idle": "Geen actieve opdracht",
+          "waiting_confirmation": "Wacht op bevestiging boven 80%",
           "waiting_data": "Wacht op gegevens",
           "watching": "Doelbewaking",
           "charging": "Bijladen waargenomen",
@@ -343,6 +336,9 @@
       }
     },
     "button": {
+      "confirm_above_80": {
+        "name": "Bevestig boven 80%"
+      },
       "start": {
         "name": "Start"
       },

@@ -12,13 +12,14 @@ from custom_components.adaptive_charge_preview.coordinator import PreviewCoordin
 from .test_control import close, controlled, fast_feedback, tick
 
 
-async def reload_running(hass, previous, vehicle, monkeypatch):
-    future = datetime.now(timezone.utc) + timedelta(minutes=10)
-    previous.sessions[vehicle].set_departure(future.timestamp())
-    previous.values[vehicle]["departure"] = future.timestamp()
+async def reload_running(hass, previous, vehicle, monkeypatch, *, at_departure=False):
+    now = datetime.now(timezone.utc)
+    departure = now if at_departure else now + timedelta(minutes=10)
+    previous.sessions[vehicle].set_departure(departure.timestamp())
+    previous.values[vehicle]["departure"] = departure.timestamp()
     stored = deepcopy(previous._store_data())
     await previous.async_shutdown()
-    clock = {"now": datetime.now(timezone.utc)}
+    clock = {"now": departure if at_departure else datetime.now(timezone.utc)}
     monkeypatch.setattr(control.dt_util, "utcnow", lambda: clock["now"])
     current = PreviewCoordinator(hass, previous.entry)
     current.store.async_load = AsyncMock(return_value=stored)
@@ -38,8 +39,9 @@ def positive_power(hass, clock, seconds):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("report_age", [0, 180, 900])
+@pytest.mark.parametrize("at_departure", [False, True])
 async def test_continuing_charge_after_restart_needs_no_new_mode_write_or_report(
-    tmp_path, monkeypatch, caplog, report_age
+    tmp_path, monkeypatch, caplog, report_age, at_departure
 ):
     caplog.set_level("INFO", logger=control.__name__)
     hass, before, vehicle, calls = await controlled(tmp_path)
@@ -48,7 +50,7 @@ async def test_continuing_charge_after_restart_needs_no_new_mode_write_or_report
         await tick(before, 2)
         hass.states.async_set("sensor.iq_energy", 102, {"unit_of_measurement": "kWh"})
         await tick(before)
-        current, stored, clock = await reload_running(hass, before, vehicle, monkeypatch)
+        current, stored, clock = await reload_running(hass, before, vehicle, monkeypatch, at_departure=at_departure)
         old_report = clock["now"] - timedelta(seconds=report_age)
         hass.states.async_set("sensor.ev_report", old_report.isoformat())
         hass.states.async_set("sensor.car_capture", "unavailable")
@@ -62,9 +64,11 @@ async def test_continuing_charge_after_restart_needs_no_new_mode_write_or_report
         hass.services.async_register("select", "select_option", delayed_mode)
         for seconds in [0, 130, 180]:
             positive_power(hass, clock, seconds)
-            await tick(current)
+            result = await tick(current)
             assert current.control.fault is None and current.control.pending is None
             assert current.control.owned_manual and not current.sessions[vehicle].terminal
+            if at_departure:
+                assert result["vehicles"][vehicle]["plan"]["reason"] == "direct_request"
         assert calls == [("mode", "Manual"), ("switch", "on")]
         assert caplog.text.count("Restored owned Manual without a new actuator write") == 1
         request = current.sessions[vehicle]
@@ -166,16 +170,24 @@ async def test_late_consistent_recovery_readback_precedes_timeout_without_positi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("blocker", ["disabled", "stop", "cleanup", "fault", "foreign", "attachment", "cap", "expired", "pending_stop", "manual_time", "external_mode", "binding"])
-async def test_positive_power_cannot_override_restore_boundaries(tmp_path, monkeypatch, blocker):
+@pytest.mark.parametrize("blocker", ["disabled", "stop", "goal", "cleanup", "fault", "foreign", "attachment", "cap", "pending_stop", "manual_time", "external_mode", "binding"])
+@pytest.mark.parametrize("at_departure", [False, True])
+async def test_positive_power_cannot_override_restore_boundaries(tmp_path, monkeypatch, blocker, at_departure):
     hass, before, vehicle, calls = await controlled(tmp_path)
     current = None
     try:
         await tick(before, 2)
-        current, _, clock = await reload_running(hass, before, vehicle, monkeypatch)
+        if blocker == "stop":
+            before.sessions[vehicle].stop("explicit_stop")
+        current, _, clock = await reload_running(hass, before, vehicle, monkeypatch, at_departure=at_departure)
         positive_power(hass, clock, 0)
         if blocker == "disabled": current.control.enabled = False
-        elif blocker == "stop": current.sessions[vehicle].stop("explicit_stop")
+        elif blocker == "stop": assert current.sessions[vehicle].terminal
+        elif blocker == "goal":
+            hass.states.async_set("sensor.tesla_soc", 70, {"unit_of_measurement": "%"})
+            hass.states.async_set("sensor.tesla_energy", 49, {"unit_of_measurement": "kWh"})
+            hass.states.async_set("sensor.tesla_range", 280, {"unit_of_measurement": "km"})
+            hass.states.async_set("sensor.car_capture", clock["now"].isoformat())
         elif blocker == "cleanup": current.control._cleanup_required = True
         elif blocker == "fault": current.control.fault = "existing_fault"
         elif blocker == "foreign": hass.states.async_set("input_boolean.legacy_master", "on")
@@ -186,9 +198,6 @@ async def test_positive_power_cannot_override_restore_boundaries(tmp_path, monke
         elif blocker == "cap":
             current.control.grant["max_kwh"] = .1
             hass.states.async_set("sensor.iq_energy", 101, {"unit_of_measurement": "kWh"})
-        elif blocker == "expired":
-            current.sessions[vehicle].set_departure(clock["now"].timestamp() - 1)
-            current.values[vehicle]["departure"] = clock["now"].timestamp() - 1
         else:
             await current.control._begin("stop", clock["now"].timestamp())
         await tick(current)
@@ -196,7 +205,8 @@ async def test_positive_power_cannot_override_restore_boundaries(tmp_path, monke
         assert calls.count(("switch", "on")) == 1
         if blocker == "fault": assert current.control.fault == "existing_fault"
         if blocker in {"cap", "manual_time"}: assert current.control.fault == "command_energy_or_manual_time_cap"
-        if blocker in {"stop", "disabled", "cleanup"}: assert calls[-1] == ("switch", "off")
+        if blocker == "goal": assert current.sessions[vehicle].reason == "vehicle_goal_confirmed"
+        if blocker in {"stop", "goal", "disabled", "cleanup"}: assert calls[-1] == ("switch", "off")
     finally:
         if current:
             await current.async_shutdown()
