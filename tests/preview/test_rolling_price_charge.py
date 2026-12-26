@@ -1013,7 +1013,7 @@ def test_dst_repeated_hour_uses_distinct_real_quarters():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy", ["b1", "b2", "current"])
 async def test_resume_parked_stop_waits_for_selected_quarter_across_restart(tmp_path, legacy):
     hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
     try:
@@ -1022,9 +1022,11 @@ async def test_resume_parked_stop_waits_for_selected_quarter_across_restart(tmp_
         await c.async_preview_action("stop", vehicle, {})
         await tick(c, 4)
         stored = c._store_data()
-        assert stored["control"]["price_user_stop"]
-        if legacy:
-            del stored["control"]["price_user_stop"]
+        assert stored["control"]["price_pause_origin"] == "user"
+        if legacy != "current":
+            del stored["control"]["price_pause_origin"]
+        if legacy == "b2":
+            stored["control"]["price_user_stop"] = True
         await c.async_shutdown()
         hass.states.async_set("binary_sensor.evse_plug", "unavailable")
         hass.states.async_set("binary_sensor.evse_plug", "on")
@@ -1154,7 +1156,7 @@ async def test_resume_releases_only_clean_legacy_stop(tmp_path):
         await c.async_preview_action("stop", vehicle, {})
         await tick(c, 3)
         saved = c.control.as_dict()
-        del saved["price_user_stop"]
+        del saved["price_pause_origin"]
         saved["price_charge_audit"] = "price_charge_amps_exceeded"
         c.control.restore(saved)
         before = list(calls)
@@ -1163,5 +1165,80 @@ async def test_resume_releases_only_clean_legacy_stop(tmp_path):
         result = await tick(c, 3)
         assert not result["price_resume_available"] and price_plan_state(result) == "stopped"
         assert calls == before
+    finally:
+        await close(hass, c)
+
+
+def restored_handoff(c):
+    """Simulate a b2 store after a completed mode return and late amps report."""
+    data = c.control.as_dict()
+    data.pop("price_pause_origin")
+    data.update(idle_blocked=True, green_interrupt=True, price_user_stop=False, price_charge=None,
+                price_charge_audit="price_charge_baseline_restored", price_amps_audit={
+                    "reason": "price_charge_amps_restore_timeout", "entity_id": CHARGING_AMPS,
+                    "written_amps": 6, "previous_amps": 16})
+    return data
+
+
+@pytest.mark.asyncio
+async def test_resume_after_legacy_smart_handoff_needs_fresh_idle_and_original_amps(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        c.control.restore(restored_handoff(c))
+        assert c.control.as_dict()["price_pause_origin"] == "legacy_handoff"
+        c.control.restore(c.control.as_dict())
+        before = c.generation
+        q = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        data = [{"time": q + n*900, "price": .306 if n < 0 else .178 if n == 0 else .139}
+                for n in range(-4, 17)]
+        hass.states.async_set("sensor.price", .178, {"data": data})
+        hass.states.async_set(CHARGING_AMPS, 6, AMP_ATTRIBUTES)
+        assert price_plan_state(await tick(c, 3)) == "stopped"
+        with pytest.raises(ValueError, match="price_resume_waiting_for_handoff"):
+            await c.async_resume_price()
+        hass.states.async_set(CHARGING_AMPS, 16, AMP_ATTRIBUTES)
+        result = await tick(c, 2)
+        assert result["price_resume_available"] and price_plan_state(result) == "stopped"
+        assert not calls and not c.sessions
+        with patch.object(c.store, "async_save", side_effect=OSError("disk full")):
+            with pytest.raises(OSError):
+                await c.async_resume_price()
+        assert c.control.as_dict()["price_pause_origin"] == "legacy_handoff" and c.control.idle_blocked
+        await ResumePriceButton(c).async_press()
+        result = await tick(c, 3)
+        assert price_plan_state(result) == "scheduled" and len(result["rolling_price_policy"]["quarters"]) == 16
+        assert not calls and not c.sessions and not c._price_grants and c.generation == before
+        assert c.control.as_dict()["price_pause_origin"] is None
+        prices(hass, .14)
+        assert price_plan_state(await tick(c, 4)) == "charging"
+        assert calls == [("mode", "Manual"), ("capped_start", 16)]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["wrong_charger", "missing_audit", "fault", "newer_stop", "manual", "active_power"])
+async def test_legacy_handoff_cannot_override_newer_or_unproven_control(tmp_path, reason):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        data = restored_handoff(c)
+        if reason == "wrong_charger":
+            data["price_amps_audit"]["entity_id"] = "number.other"
+        elif reason == "missing_audit":
+            data["price_amps_audit"] = None
+        elif reason == "fault":
+            data["price_charge_audit"] = "price_charge_amps_exceeded"
+        elif reason == "manual":
+            hass.states.async_set("select.ev_mode", "Manual", {"options": ["Smart", "Manual"]})
+        elif reason == "active_power":
+            hass.states.async_set("sensor.hw_power", 5000, {"unit_of_measurement": "W"})
+        c.control.restore(data)
+        if reason == "newer_stop":
+            c.control.block_idle_for_connection(price_stop=True)
+            c.control.restore(c.control.as_dict())
+        prices(hass, .14)
+        with pytest.raises(ValueError, match="price_resume_"):
+            await c.async_resume_price()
+        assert price_plan_state(await tick(c, 3)) == "stopped" and not calls
     finally:
         await close(hass, c)

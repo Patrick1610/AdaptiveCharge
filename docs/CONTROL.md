@@ -294,8 +294,11 @@ Een overname van de paal, een technische beveiliging en een gestopte
 AI-voertuigopdracht kun je hiermee niet opheffen. De sensor **Automatische
 laadplanning** toont met `resume_available` of de knop bruikbaar is en met
 `resume_blocker` waarom een pauze eventueel geblokkeerd blijft.
-De vorige modus wordt
-hersteld zodra de kabel los is, zodat Slim tussendoor niet zelfstandig hervat.
+Bij een oudere pauze na een vertraagde terugmelding van de laadstroom kan de
+knop ook beschikbaar komen zodra de overdracht naar Slim klaar is en de
+oorspronkelijke stroomsterkte op dezelfde paal bevestigd is. Een nieuwe
+overname of beveiliging trekt deze mogelijkheid in. Tijdens een gewone
+prijspauze wordt de vorige modus pas hersteld zodra de kabel los is.
 Een latere handmatige laadstart neemt de bediening weer over.
 Als de kabelstatus uitvalt, stopt AdaptiveCharge zijn eigen lading via de vastgelegde
 laadpaal en wacht met het herstellen van de modus op de kabelstatus.
