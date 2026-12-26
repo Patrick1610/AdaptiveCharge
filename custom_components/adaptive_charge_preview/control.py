@@ -84,6 +84,7 @@ class ChargerControl:
         self._connection_unknown_since: float | None = None
         self.green_hold: dict[str, Any] | None = None
         self.idle_blocked = False
+        self._price_user_stop = False
         self._charger_outage = False
         self.pause_audit: dict[str,Any] | None = None
         self._green_interrupt = False
@@ -277,9 +278,17 @@ class ChargerControl:
             self.price_charge_audit = "price_charge_invalid_stored_authority"
             self.block_idle_for_connection()
 
+        # Before 5.4.0b2 only an explicitly held, parked outlet with a clean
+        # stop audit is recoverable. Never infer consent from idle_blocked alone.
+        legacy_stop = bool(self.price_charge and self.price_charge.get("keep_stopped")
+                           and self.price_charge["phase"] == "parked"
+                           and self.price_charge_audit == "price_charge_off_baseline_deferred")
+        self._price_user_stop = bool(self.idle_blocked and data.get("price_user_stop", legacy_stop) is True
+                                     and (price_charge is None or self.price_charge is not None))
+
     def as_dict(self) -> dict[str, Any]:
         """Return the persisted authority and bounded asynchronous operation."""
-        return {"version": 1, "enabled": self.enabled, "grant": deepcopy(self.grant), "owned_manual": self.owned_manual, "pending": deepcopy(self.pending), "limit": deepcopy(self.limit), "dormant_limits": deepcopy(self.dormant_limits), "fault": self.fault, "cleanup_connection": self._cleanup_connection, "cleanup_required": self._cleanup_required, "interlock_fault": self._interlock_fault, "limit_audit": deepcopy(self.limit_audit), "interlock_since": self._interlock_since, "connection_unknown_since": self._connection_unknown_since, "green_hold":deepcopy(self.green_hold), "idle_blocked":self.idle_blocked, "charger_outage":self._charger_outage,"pause_audit":deepcopy(self.pause_audit),"green_interrupt":self._green_interrupt, "price_charge": deepcopy(self.price_charge), "price_charge_audit": self.price_charge_audit, "price_amps_audit": deepcopy(self.price_amps_audit)}
+        return {"version": 1, "enabled": self.enabled, "grant": deepcopy(self.grant), "owned_manual": self.owned_manual, "pending": deepcopy(self.pending), "limit": deepcopy(self.limit), "dormant_limits": deepcopy(self.dormant_limits), "fault": self.fault, "cleanup_connection": self._cleanup_connection, "cleanup_required": self._cleanup_required, "interlock_fault": self._interlock_fault, "limit_audit": deepcopy(self.limit_audit), "interlock_since": self._interlock_since, "connection_unknown_since": self._connection_unknown_since, "green_hold":deepcopy(self.green_hold), "idle_blocked":self.idle_blocked, "price_user_stop":self._price_user_stop, "charger_outage":self._charger_outage,"pause_audit":deepcopy(self.pause_audit),"green_interrupt":self._green_interrupt, "price_charge": deepcopy(self.price_charge), "price_charge_audit": self.price_charge_audit, "price_amps_audit": deepcopy(self.price_amps_audit)}
 
     def interrupt_idle_start(self, *, stop: bool = False) -> None:
         """Immediately interlock pending automatic positive writes until Stop is saved."""
@@ -287,13 +296,14 @@ class ChargerControl:
         if stop:
             self._price_stop_requested = True
 
-    def block_idle_for_connection(self, *, price_stop: bool = False) -> None:
-        """Explicit Stop also prevents an idle economic pause from resuming."""
+    def block_idle_for_connection(self, *, price_stop: bool = False, user_stop: bool = False) -> None:
+        """Never convert an existing protection or takeover into a resumable Stop."""
+        self._price_user_stop = user_stop and (not self.idle_blocked or self._price_user_stop)
         self.idle_blocked = True
         self._green_interrupt = True
         if self.green_hold:
             self.green_hold["retire_reason"] = "explicit_stop_preserved"
-        if price_stop and self.price_charge:
+        if (price_stop or user_stop) and self.price_charge:
             self.price_charge["keep_stopped"] = True
 
     def latch_ai_stop(self) -> None:
@@ -306,7 +316,7 @@ class ChargerControl:
         if charger_unplugged or not self._ai_grant:
             if self.green_hold:
                 self.green_hold.update(release_required=True,release_reason="physical_unplug")
-            self.idle_blocked = False
+            self.idle_blocked = self._price_user_stop = False
             self._green_interrupt = False
             self._price_stop_requested = False
         request = self.coordinator.sessions.get(self.grant["vehicle_id"]) if self._ai_grant else None
@@ -399,6 +409,7 @@ class ChargerControl:
                 ("enphase_ev", "start_charging"), ("enphase_ev", "stop_charging"),
             }
         )
+        explicit_stop = False
         if price_override:
             self.coordinator.disarm_limit()
             switch = state(self.hass, self.config.get("charger_switch_entity"))
@@ -415,7 +426,7 @@ class ChargerControl:
         idle_override = self.config.get("economic_enabled") and ((data.get("domain") == "switch" and charger_target and event.context.user_id) or (data.get("domain") == "select" and data.get("service") == "select_option" and mode_target))
         if idle_override and (self.green_hold or not self.grant):
             self._green_interrupt = True  # Interrupt only; mutate authority under the lock.
-            self._events.append({"kind":"idle_override"})
+            self._events.append({"kind": "idle_override", "stop": explicit_stop})
             self.hass.async_create_task(self._apply_service_events())
         affected = [item["entity_id"] for item in [*self.dormant_limits, *([self.limit] if self.limit else [])] if data.get("domain") == "number" and self._targets(service_data, item["entity_id"])]
         if affected:
@@ -456,7 +467,7 @@ class ChargerControl:
         while self._events:
             event = self._events.pop(0)
             if event["kind"] == "price_override":
-                self.block_idle_for_connection(price_stop=event["stop"])
+                self.block_idle_for_connection(user_stop=event["stop"])
                 if event["amps_override"] and self.price_charge:
                     self.price_charge.pop("restore_amps", None)
                     self.price_charge["yield_amps_override"] = True
@@ -467,7 +478,7 @@ class ChargerControl:
                     await self.coordinator._save(immediate=True)
                 continue
             if event["kind"] == "idle_override":
-                self.block_idle_for_connection()
+                self.block_idle_for_connection(user_stop=event.get("stop", False))
                 await self._retire_green_pause("explicit_foreign_green_control_preserved",notify=True)
                 await self.coordinator._save(immediate=True)
                 continue
@@ -680,7 +691,7 @@ class ChargerControl:
         self._cleanup_connection = None
         self._restored = False
         self._external_mode = False
-        self.idle_blocked = False
+        self.idle_blocked = self._price_user_stop = False
         self._green_interrupt = False
         self._price_stop_requested = False
 
@@ -1498,11 +1509,56 @@ class ChargerControl:
         return None, bool(plug and plug.state == "off")
 
     def _price_charge_allowed(self, selected: bool) -> bool:
-        return bool(selected and self.enabled and not self.idle_blocked and not self._green_interrupt
-                    and not self._stop_requested and not self.ai_stop_latched and not self.has_limits
+        return bool(selected and not self.idle_blocked and not self._green_interrupt and self._price_control_ready())
+
+    def _price_control_ready(self) -> bool:
+        return bool(self.enabled and not self._stop_requested and not self.ai_stop_latched and not self.has_limits
                     and not self._cleanup_required and not self.owned_manual and not self.pending and not self.green_hold
                     and not any(not request.terminal for request in self.coordinator.sessions.values())
                     and not self.interlock(check_grant=False))
+
+    def price_resume_blocker(self) -> str | None:
+        """Use the same live checks for the price sensor, button and command."""
+        if not self.idle_blocked or not self._price_user_stop:
+            return "price_resume_no_user_pause"
+        if (self._closed or self.fault or self._external_mode or self.foreign_reason()
+                or not self._price_control_ready() or not self.coordinator._rolling_price_hours()
+                or self._events or not self._physical_attachment()[0]):
+            return "price_resume_unavailable"
+        power = physical_power(self.hass, self.config, dt_util.utcnow().timestamp())
+        charging = self._price_charger_entity("binary_sensor", "charging")
+        if not (power["independent"] and self._price_charger_stopped(power)
+                and charging and charging.state == "off"):
+            return "price_resume_waiting_for_idle"
+        charge = self.price_charge
+        if charge and (charge["phase"] != "parked" or not charge.get("keep_stopped")
+                       or charge.get("return_only") or charge.get("yield_amps_override")
+                       or any(key in charge for key in ("restore_amps", "retry_after", "surge_at", "cleanup_since"))
+                       or charge["binding"] != self._price_charge_binding(self.config)
+                       or not self._mode_confirmed("Manual")):
+            return "price_resume_unconfirmed_charger"
+        return None
+
+    async def resume_price(self) -> None:
+        """Release only this outlet's verified idle Stop under the coordinator lock."""
+        if blocker := self.price_resume_blocker():
+            raise ValueError(blocker)
+        charge = self.price_charge
+        previous = deepcopy(charge)
+        if charge:
+            attachment, _ = self._physical_attachment()
+            # A restart can change last_changed. Only this explicit operator
+            # action authorises the currently plugged-in, independently idle outlet.
+            charge.update(attachment=attachment, keep_stopped=False)
+        self.idle_blocked = self._price_user_stop = False
+        self._green_interrupt = self._price_stop_requested = False
+        try:
+            await self.coordinator._save(immediate=True)
+        except (Exception, asyncio.CancelledError):
+            self.price_charge = previous
+            self.block_idle_for_connection(user_stop=True)
+            self._price_stop_requested = True
+            raise
 
     def _price_charger_stopped(self, power: dict[str, Any]) -> bool:
         switch = state(self.hass, self.config.get("charger_switch_entity"))
@@ -1713,7 +1769,9 @@ class ChargerControl:
         """Restore the prior mode after OFF, or keep the debt while Stop bars Smart."""
         if (attachment or unplugged) and not await self._restore_price_amps(charge, now):
             return
-        if not unplugged and (attachment is None or attachment == charge["attachment"]
+        # A refreshed plug timestamp alone cannot release a parked user Stop to Smart.
+        if not unplugged and (attachment is None or self.idle_blocked and self._price_user_stop
+                              or attachment == charge["attachment"]
                               and (hold or charge.get("keep_stopped") or self._price_stop_requested)):
             if charge["phase"] != "parked":
                 charge["phase"] = "parked"
@@ -1762,7 +1820,7 @@ class ChargerControl:
                 self._stop_requested = False
                 self._price_stop_requested = False
             if self.idle_blocked:
-                self.idle_blocked = self._green_interrupt = False
+                self.idle_blocked = self._price_user_stop = self._green_interrupt = False
                 await self.coordinator._save(immediate=True)
         source = self._price_amps_source() if policy.get("enabled") else None
         ceiling = charge.get("original_amps") if charge else None

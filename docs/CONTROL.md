@@ -271,7 +271,8 @@ telt volledig mee. Alleen kijken naar de planning verbruikt geen plaatsen.
 `quarters` met tijdstempels in seconden, prijs en rang. De kaart toont lokale
 tijden. Bij een eigen opdracht toont de lijst de prijsopties ter informatie.
 **Start opdracht** neemt de planning over met de gebruikelijke controles.
-Een Stop blijft gelden tot een eigen Start of een nieuwe aansluiting.
+De selectie gebruikt geen accustand. De auto kan dus zijn eigen limiet bereiken
+voordat het goedkoopste van de gekozen kwartieren begint.
 De prijsregeling kan alleen starten met de hoofdschakelaar aan en een
 aangesloten auto. Zij vraagt maximaal 16 A per fase binnen de huidige grenzen
 van de paal. De vroegere instelling voor een lager tariefvermogen vervalt.
@@ -283,9 +284,17 @@ zijn eigen lading en houdt de paal op dezelfde aansluiting uit om hervatten door
 Slim of Green te voorkomen. Bij nieuwe goedkope kwartieren kan het laden daarna
 vanzelf hervatten. Bij een verandering van laadstroom wacht AdaptiveCharge op
 stilstand vóór het een nieuwe start met die stroom vraagt. Na **Stop** blijft
-automatisch bijladen uit tot de volgende aansluiting of een eigen Start. Ook
-een tussentijdse overname van de paal beëindigt automatisch bijladen.
-Na Stop blijft het laadpunt uit op dezelfde aansluiting. De vorige modus wordt
+automatisch bijladen uit tot de volgende aansluiting, een eigen Start of een
+druk op **Automatisch laden hervatten** bij het laadpaalapparaat. Deze knop
+heft alleen een handmatige pauze van de prijsregeling op bij een aangesloten,
+aantoonbaar stilstaande paal. Hij maakt geen opdracht aan, wijzigt geen
+autolimiet en behoudt verbruikte kwartieren. In een geselecteerd kwartier kan
+de regeling meteen starten. Daarbuiten wacht ze op het volgende gekozen kwartier.
+Een overname van de paal, een technische beveiliging en een gestopte
+AI-voertuigopdracht kun je hiermee niet opheffen. De sensor **Automatische
+laadplanning** toont met `resume_available` of de knop bruikbaar is en met
+`resume_blocker` waarom een pauze eventueel geblokkeerd blijft.
+De vorige modus wordt
 hersteld zodra de kabel los is, zodat Slim tussendoor niet zelfstandig hervat.
 Een latere handmatige laadstart neemt de bediening weer over.
 Als de kabelstatus uitvalt, stopt AdaptiveCharge zijn eigen lading via de vastgelegde

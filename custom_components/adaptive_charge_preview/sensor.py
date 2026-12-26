@@ -95,6 +95,8 @@ class PricePlanSensor(PreviewEntity, SensorEntity):
                 "next_start": slots[0]["start"] if slots else None,
                 "charger_connected": self.row.get("charger_connected"),
                 "request_has_priority": True,
+                "resume_available": self.row.get("price_resume_available", False),
+                "resume_blocker": self.row.get("price_resume_blocker"),
                 "control_status": self.row.get("control_status")}
 
 

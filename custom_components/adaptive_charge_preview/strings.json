@@ -312,7 +312,7 @@
         "state": {
           "disabled": "Price control off",
           "request": "Vehicle request takes priority",
-          "stopped": "Paused until Start or reconnection",
+          "stopped": "Paused · resume automatic charging or select Start",
           "master_off": "Master off",
           "waiting_data": "Waiting for data",
           "disconnected": "Unplugged",
@@ -351,6 +351,9 @@
       }
     },
     "button": {
+      "resume_price": {
+        "name": "Resume automatic charging"
+      },
       "start": {
         "name": "Start"
       },

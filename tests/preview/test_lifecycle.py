@@ -62,7 +62,10 @@ async def test_full_setup_platforms_and_unload_are_read_only(tmp_path):
         assert e.state is ConfigEntryState.LOADED
         assert e.runtime_data.data["control_enabled"] is False
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),e.entry_id)
-        assert len(registered)==12
+        assert len(registered)==13
+        resume = next(item for item in registered if item.translation_key == "resume_price")
+        assert resume.domain == "button" and resume.config_subentry_id is None
+        assert hass.states.get(resume.entity_id).state == "unavailable"
         auto = next(item for item in registered if item.translation_key == "price_plan")
         assert auto.domain == "sensor" and auto.config_subentry_id is None
         assert hass.states.get(auto.entity_id).state == "disabled"
@@ -222,7 +225,7 @@ async def test_real_config_and_vehicle_subentry_flows(tmp_path):
         assert len(configured.subentries)==1
         assert configured.state is ConfigEntryState.LOADED
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id)
-        assert len(registered)==12 and sum(e.config_subentry_id is not None for e in registered)==8
+        assert len(registered)==13 and sum(e.config_subentry_id is not None for e in registered)==8
         subentry_id=next(iter(configured.subentries))
         own=next(e.entity_id for e in registered if e.domain=="sensor")
         rejected=await hass.config_entries.subentries.async_init((configured.entry_id,"vehicle"),context={"source":"user"},data={**vehicle,"soc_entity":own})
@@ -250,7 +253,7 @@ async def test_real_config_and_vehicle_subentry_flows(tmp_path):
         hass.config_entries.async_remove_subentry(configured,subentry_id)
         await hass.async_block_till_done()
         assert configured.state is ConfigEntryState.LOADED and not configured.subentries
-        assert len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id))==4
+        assert len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id))==5
     finally:
         await hass.async_block_till_done()
         for configured in hass.config_entries.async_entries(DOMAIN):

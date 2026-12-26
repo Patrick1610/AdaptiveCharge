@@ -312,7 +312,7 @@
         "state": {
           "disabled": "Prijsregeling uit",
           "request": "Eigen opdracht heeft voorrang",
-          "stopped": "Gepauzeerd tot Start of opnieuw aansluiten",
+          "stopped": "Gepauzeerd · hervat automatisch laden of kies Start",
           "master_off": "Hoofdschakelaar uit",
           "waiting_data": "Wacht op gegevens",
           "disconnected": "Geen auto aangesloten",
@@ -351,6 +351,9 @@
       }
     },
     "button": {
+      "resume_price": {
+        "name": "Automatisch laden hervatten"
+      },
       "start": {
         "name": "Start"
       },

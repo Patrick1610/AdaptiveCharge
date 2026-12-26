@@ -418,6 +418,9 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                           rolling_price_charge_audit=self.control.price_charge_audit,
                           rolling_price_amps_audit=deepcopy(self.control.price_amps_audit),
                           rolling_price_charge_phase=self.control.price_charge["phase"] if self.control.price_charge else None)
+            blocker = self.control.price_resume_blocker()
+            result["price_resume_available"] = blocker is None
+            result["price_resume_blocker"] = blocker if self.control.idle_blocked else None
             for row in result["vehicles"].values():
                 row["control_enabled"] = self.control.enabled
                 if self.control.ai_stop_latched and self.control.owns(row["vehicle_id"], terminal=True):
@@ -470,6 +473,14 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if warning:
                 row["warnings"].append("delivered_power_below_planning_capacity")
 
+    async def async_resume_price(self) -> None:
+        """Resume pricing only on a settled outlet, never queue past a newer Stop."""
+        if self._lock.locked() or self._attachment_ends or self._uncertain_unplug_at is not None:
+            raise ValueError("price_resume_busy")
+        async with self._lock:
+            await self.control.resume_price()
+        await self.async_request_refresh()
+
     async def async_set_control_enabled(self, enabled: bool) -> None:
         """Persist the master; enabling alone cannot adopt a preview request."""
         self.disarm_limit()
@@ -490,7 +501,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async with self._lock:
             if owned_grant is not None and self.control.grant is not owned_grant:
                 return  # A later Start superseded the captured command.
-            self.control.block_idle_for_connection(price_stop=True)
+            self.control.block_idle_for_connection(user_stop=True)
             if owned_grant is not None:
                 self.control.latch_ai_stop()
             request = self.sessions.get(vehicle_id)
@@ -871,7 +882,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.sessions[vehicle_id].reference_measured_at = existing.reference_measured_at if existing else self.reference_times.get(vehicle_id)
             elif action == "stop":
                 if not any(not s.terminal for s in self.sessions.values()) or self.control.owns(vehicle_id,terminal=True):
-                    self.control.block_idle_for_connection(price_stop=True)
+                    self.control.block_idle_for_connection(user_stop=True)
                 request = self.sessions.get(vehicle_id)
                 native, token = self._native()
                 if native and native.get("v") == self.profiles[vehicle_id]["kind"]:

@@ -19,6 +19,9 @@ Bij meer dan 10%, 30% of 50% korting op de voorgaande 168 uur zijn er maximaal
 De sensor **Automatische laadplanning** toont de selectie ook in rust.
 **Start opdracht** heeft altijd voorrang op dit prijsadvies. Een eerdere Stop,
 de hoofdschakelaar, de laadpaalgrenzen en de autolimiet blijven gelden.
+Met **Automatisch laden hervatten** op het laadpaalapparaat hef je een handmatige
+prijspauze op zonder een laadopdracht te geven. Alleen een geselecteerd kwartier
+kan dan tot laden leiden. De selectie houdt geen rekening met de vrije accuruimte.
 
 **Limiet verhogen** staat per auto standaard uit. Een bestaand maximum van
 85% telt ook als je dit vóór Start in de auto hebt ingesteld. Vraagt je doel

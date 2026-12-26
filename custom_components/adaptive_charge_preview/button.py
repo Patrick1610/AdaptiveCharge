@@ -1,4 +1,4 @@
-"""Per-vehicle commands; actual hardware authority comes from the shared master."""
+"""Vehicle commands and charger-wide automatic price control."""
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
@@ -12,8 +12,30 @@ from .entity import PreviewEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     """Use real entities so dashboard actions need no templated vehicle IDs."""
+    async_add_entities([ResumePriceButton(entry.runtime_data)])
     for vehicle_id in entry.runtime_data.profiles:
         async_add_entities([CommandButton(entry.runtime_data, vehicle_id, action) for action in ("start", "stop")], config_subentry_id=vehicle_id)
+
+
+class ResumePriceButton(PreviewEntity, ButtonEntity):
+    """Release a manual pause without creating a vehicle request."""
+
+    _attr_icon = "mdi:calendar-play"
+
+    def __init__(self, coordinator: PreviewCoordinator) -> None:
+        super().__init__(coordinator, "resume_price")
+
+    @property
+    def available(self) -> bool:
+        """Only offer the action for a paused price controller."""
+        return super().available and self.row.get("price_resume_available") is True
+
+    async def async_press(self) -> None:
+        """Let the normal price controller decide whether and when to charge."""
+        try:
+            await self.coordinator.async_resume_price()
+        except ValueError as exc:
+            raise ServiceValidationError(str(exc)) from exc
 
 
 class CommandButton(PreviewEntity, ButtonEntity):
