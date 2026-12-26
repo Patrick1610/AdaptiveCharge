@@ -15,12 +15,10 @@
             "name": "Electricity prices",
             "data": {
               "price_entity": "Tariff source",
-              "rolling_price_hours": "Charge below rolling average without a request (hours)",
-              "rolling_reduced_amps": "Charging current for below-average prices"
+              "rolling_price_hours": "Charge below rolling average without a request (hours)"
             },
             "data_description": {
-              "rolling_price_hours": "Defaults to 168 hours (7 days). Use 0 to disable. The vehicle charge limit still applies.",
-              "rolling_reduced_amps": "Defaults to 6 A per phase. Applies at a discount over 10% and up to 30% of the absolute rolling mean."
+              "rolling_price_hours": "Default 168 hours, 0 disables. Selects up to 4, 8 or 16 of the cheapest quarters at discounts over 10, 30 or 50%. Up to 16 A. Vehicle requests take priority."
             }
           },
           "charger_connections": {
@@ -105,12 +103,10 @@
             "name": "Electricity prices",
             "data": {
               "price_entity": "Tariff source",
-              "rolling_price_hours": "Charge below rolling average without a request (hours)",
-              "rolling_reduced_amps": "Charging current for below-average prices"
+              "rolling_price_hours": "Charge below rolling average without a request (hours)"
             },
             "data_description": {
-              "rolling_price_hours": "Defaults to 168 hours (7 days). Use 0 to disable. The vehicle charge limit still applies.",
-              "rolling_reduced_amps": "Defaults to 6 A per phase. Applies at a discount over 10% and up to 30% of the absolute rolling mean."
+              "rolling_price_hours": "Default 168 hours, 0 disables. Selects up to 4, 8 or 16 of the cheapest quarters at discounts over 10, 30 or 50%. Up to 16 A. Vehicle requests take priority."
             }
           },
           "charger_connections": {
@@ -197,7 +193,6 @@
     },
     "error": {
       "rolling_price_source_required": "Select a source with quarter-hour prices and use a whole number of hours.",
-      "rolling_reduced_amps_invalid": "Choose a whole current from 6 to 16 A.",
       "preview_source": "Select an existing source entity; AdaptiveCharge output cannot be its own input."
     }
   },
@@ -311,6 +306,22 @@
       },
       "planning": {
         "name": "Charge planning"
+      },
+      "price_plan": {
+        "name": "Automatic charging plan",
+        "state": {
+          "disabled": "Price control off",
+          "request": "Vehicle request takes priority",
+          "stopped": "Paused until Start or reconnection",
+          "master_off": "Master off",
+          "waiting_data": "Waiting for data",
+          "disconnected": "Unplugged",
+          "no_slots": "No quarters selected",
+          "scheduled": "Scheduled · Start takes priority",
+          "selected": "Quarter selected · awaiting charge confirmation",
+          "charging": "Automatic charging measured",
+          "check_charger": "Check charger"
+        }
       }
     },
     "binary_sensor": {

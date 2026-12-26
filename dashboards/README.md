@@ -14,6 +14,11 @@ uitsluitend een lokaal bestand en maakt geen verbinding met HA.
 .venv/bin/python tools/preview_dashboard.py
 ```
 
+De kaart **Goedkoop laden zonder opdracht** gebruikt vanaf 5.4 de sensor van
+de laadpaal voor het prijsadvies. Controleer ook de vertaalde entity-ID van
+deze sensor. De kaart laat de eigen startknop beschikbaar en toont welke
+regeling voorrang heeft. Het advies blijft leesbaar na Stop.
+
 Vanaf 5.1 toont Overzicht de echte gedeelde hoofdschakelaar. Beide autoviews tonen
 het eigen doel, vertrek, terugval en de eigen Start/Stop-knoppen. Met de hoofdschakelaar
 uit blijft Start een lokale simulatie. Met de hoofdschakelaar aan geeft Start echte

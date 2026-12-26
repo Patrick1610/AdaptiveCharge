@@ -21,7 +21,7 @@ from homeassistant.helpers.event import async_track_point_in_utc_time, async_tra
 from homeassistant.helpers import entity_registry as er, device_registry as dr, area_registry as ar
 from homeassistant.util import dt as dt_util
 
-from .const import MAX_COHERENCE_SPREAD, SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
+from .const import PRICE_QUARTER_SECONDS, MAX_COHERENCE_SPREAD, SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
 from .core.models import demand, finite, timestamp
 from .core.planner import deadline_fallback
 from .const import AI_OPTIMISATION, DOMAIN, MAX_CHARGER_POWER_KW, MAX_CLOCK_SKEW, SELF_CONSUMPTION
@@ -1497,8 +1497,8 @@ class ChargerControl:
             return plug.last_changed.isoformat(), False
         return None, bool(plug and plug.state == "off")
 
-    def _price_charge_allowed(self, below_mean: bool) -> bool:
-        return bool(below_mean and self.enabled and not self.idle_blocked and not self._green_interrupt
+    def _price_charge_allowed(self, selected: bool) -> bool:
+        return bool(selected and self.enabled and not self.idle_blocked and not self._green_interrupt
                     and not self._stop_requested and not self.ai_stop_latched and not self.has_limits
                     and not self._cleanup_required and not self.owned_manual and not self.pending and not self.green_hold
                     and not any(not request.terminal for request in self.coordinator.sessions.values())
@@ -1551,6 +1551,15 @@ class ChargerControl:
             charge.update(phase=phase, sent=now)
         if phase == "manual":
             charge["manual_sent"] = now
+        # Both Manual and Start can energise the outlet. Commit their slot in
+        # the same durable snapshot as the intent, before sending either.
+        reservation = None
+        if phase in ("manual", "charging"):
+            policy = self.coordinator.rolling_policy(now)
+            if not policy.get("eligible"):
+                self.price_charge = previous
+                raise DispatchRefused("price_charge_window_closed")
+            reservation = self.coordinator.reserve_price_quarter(policy)
         await self.coordinator._save(immediate=True)
         try:
             if self.foreign_reason() or charge["binding"] != self._price_charge_binding(self.config):
@@ -1572,7 +1581,8 @@ class ChargerControl:
             if phase in ("setting_amps", "manual", "charging"):
                 policy = self.coordinator.rolling_policy(check_at)
                 target = self._price_amps_target(policy.get("requested_amps", 0), source, charge["original_amps"])
-                if attachment != charge["attachment"] or not self._price_charge_allowed(target is not None) or target != charge["amps"]:
+                if (attachment != charge["attachment"] or not self._price_charge_allowed(target is not None)
+                        or target != charge["amps"] or check_at // PRICE_QUARTER_SECONDS != now // PRICE_QUARTER_SECONDS):
                     raise DispatchRefused("price_charge_window_closed")
                 mode = "Manual" if phase == "charging" else charge["baseline"]
                 correct_mode = self._mode_confirmed(mode, previous.get("manual_sent"))
@@ -1621,6 +1631,8 @@ class ChargerControl:
             else:
                 await self._dispatch("switch", "turn_off", cfg["charger_switch_entity"], price_charge=True)
         except DispatchRefused:
+            if reservation is not None:
+                self.coordinator.cancel_price_reservation(reservation)
             self.price_charge = previous
             await self.coordinator._save(immediate=True)
             raise

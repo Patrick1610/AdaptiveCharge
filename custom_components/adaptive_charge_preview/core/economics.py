@@ -11,9 +11,9 @@ from datetime import datetime, timedelta, time
 from math import fsum, isfinite
 from zoneinfo import ZoneInfo
 
-from ..const import (DEFAULT_ROLLING_REDUCED_AMPS, START_DISCOUNT, FULL_DISCOUNT, EPSILON_KWH, MAX_HORIZON_SECONDS,
-                     MAX_ROLLING_CHARGE_AMPS, MIN_ROLLING_CHARGE_AMPS, PRICE_QUARTER_SECONDS)
-from .models import Plan, Tariff, Window, finite
+from ..const import (PRICE_TIERS, EPSILON_KWH, MAX_HORIZON_SECONDS,
+                     MAX_ROLLING_CHARGE_AMPS, PRICE_QUARTER_SECONDS)
+from .models import Plan, Tariff, Window
 from .planner import _short_gaps, _slots, deadline_fallback
 
 
@@ -83,47 +83,65 @@ def quarter_imports(rows: list[Tariff]) -> dict[int, float]:
     }
 
 
-def rolling_reduced_amps(value: object) -> int | None:
-    """The reduced tier accepts only whole amps within the Enphase range."""
-    amps = finite(value)
-    if amps is not None and MIN_ROLLING_CHARGE_AMPS <= amps <= MAX_ROLLING_CHARGE_AMPS and amps.is_integer():
-        return int(amps)
-    return None
+def _select_price_quarters(ranked: list[tuple[float, int]], thresholds: dict[int, float],
+                           used: int) -> tuple[int, list[dict]]:
+    """Try the largest qualifying tier first. Only the smallest may be partial."""
+    for size, threshold in reversed(thresholds.items()):
+        remaining = size - used
+        if remaining <= 0:
+            continue
+        selected = [(price, t) for price, t in ranked[:remaining] if price < threshold - 1e-9]
+        if not selected or (size != PRICE_TIERS[0][0] and len(selected) < remaining):
+            continue
+        slots = [{"start": t, "end": t + PRICE_QUARTER_SECONDS, "price_eur_kwh": price, "rank": rank}
+                 for rank, (price, t) in enumerate(selected, 1)]
+        return size, sorted(slots, key=lambda slot: slot["start"])
+    return 0, []
 
 
 def rolling_import_policy(live: dict[int, float], history: dict[int, float], now: float, hours: int,
-                          *, reduced_amps: int = DEFAULT_ROLLING_REDUCED_AMPS) -> dict:
-    """Compare one published quarter to the complete preceding price window."""
-    quarter = int(now // PRICE_QUARTER_SECONDS) * PRICE_QUARTER_SECONDS
-    previous = range(quarter - hours * 3600, quarter, PRICE_QUARTER_SECONDS)
-    prices = [history[start] for start in previous if start in history]
-    average = fsum(price / len(previous) for price in prices) if len(prices) == len(previous) else None
+                          *, used: int = 0) -> dict:
+    """Rank the live forward curve against a single trailing mean, on UTC quarters.
+
+    An upgrade to eight or sixteen requires the last slot of that tier to
+    qualify too. Already authorised quarters consume places in the ranking.
+    """
+    step = PRICE_QUARTER_SECONDS
+    quarter = int(now // step) * step
+    previous = range(quarter - hours * 3600, quarter, step)
+    prices = [history[t] for t in previous if t in history and isfinite(history[t])]
+    mean = fsum(p / len(previous) for p in prices) if previous and len(prices) == len(previous) else None
+    ranked = sorted((p, t) for t, p in live.items()
+                    if t >= quarter and t % step == 0 and isfinite(p))
+    through = max((t + step for _, t in ranked), default=None)
     current = live.get(quarter)
-    start_threshold = average - START_DISCOUNT * abs(average) if average is not None else None
-    cheap = current is not None and start_threshold is not None and current < start_threshold - 1e-9
-    full_threshold = average - FULL_DISCOUNT * abs(average) if average is not None else None
-    amps = MAX_ROLLING_CHARGE_AMPS if cheap and current < full_threshold - 1e-9 else reduced_amps if cheap else 0
+    if current is not None and not isfinite(current):
+        current = None
+    thresholds = {size: mean - discount * abs(mean) for size, discount in PRICE_TIERS} if mean is not None else {}
+    capacity, slots = _select_price_quarters(ranked, thresholds, used)
+    eligible = bool(slots and slots[0]["start"] == quarter)
     if current is None:
         reason = "current_quarter_price_missing"
-    elif average is None:
+    elif mean is None:
         reason = "incomplete_rolling_price_history"
+    elif eligible:
+        reason = "selected_cheap_quarter"
+    elif current >= thresholds[4] - 1e-9:
+        reason = "at_or_above_rolling_threshold"
     else:
-        reason = "below_rolling_threshold" if cheap else "at_or_above_rolling_threshold"
+        reason = "outside_cheapest_quarters"
     return {
-        "enabled": True,
-        "hours": hours,
-        "quarter_end": quarter + PRICE_QUARTER_SECONDS,
-        "current_eur_kwh": current,
-        "mean_eur_kwh": average,
-        "start_below_eur_kwh": start_threshold,
-        "full_power_below_eur_kwh": full_threshold,
-        "reduced_amps": reduced_amps,
-        "requested_amps": amps,
-        "known_quarters": len(prices),
-        "required_quarters": len(previous),
-        "below_mean": current is not None and average is not None and current < average - 1e-9,
-        "eligible": cheap,
-        "reason": reason,
+        "enabled": True, "hours": hours, "quarter_end": quarter + step,
+        "current_eur_kwh": current, "mean_eur_kwh": mean,
+        "start_below_eur_kwh": thresholds.get(4),
+        "eight_below_eur_kwh": thresholds.get(8),
+        "sixteen_below_eur_kwh": thresholds.get(16),
+        "requested_amps": MAX_ROLLING_CHARGE_AMPS if eligible else 0,
+        "known_quarters": len(prices), "required_quarters": len(previous),
+        "below_mean": current is not None and mean is not None and current < mean - 1e-9,
+        "eligible": eligible, "reason": reason, "quarters": slots,
+        "tier": capacity, "used_quarters": used, "published_until": through,
+        "published_quarters": len(ranked),
     }
 
 

@@ -11,7 +11,7 @@ from homeassistant.exceptions import ConfigEntryError, ServiceValidationError, H
 from homeassistant.helpers import config_validation as cv
 import voluptuous as vol
 
-from .const import DEFAULT_ROLLING_REDUCED_AMPS, DOMAIN
+from .const import DOMAIN
 from .coordinator import PreviewCoordinator
 from .sources import charger_settings
 from .tariffs import estimate_zonneplan_month
@@ -25,12 +25,12 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Bring charger settings up to date without replacing entities."""
     if entry.version != 1:
         return False
-    if entry.minor_version < 3:
+    if entry.minor_version < 4:
         data = dict(entry.data)
         if entry.minor_version < 2:
             data = charger_settings(hass, data)
-        data.setdefault("rolling_reduced_amps", DEFAULT_ROLLING_REDUCED_AMPS)
-        hass.config_entries.async_update_entry(entry, data=data, minor_version=3)
+        data.pop("rolling_reduced_amps", None)
+        hass.config_entries.async_update_entry(entry, data=data, minor_version=4)
     return True
 
 

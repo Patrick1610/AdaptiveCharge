@@ -15,12 +15,10 @@
             "name": "Elektriciteitsprijs",
             "data": {
               "price_entity": "Tariefbron",
-              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)",
-              "rolling_reduced_amps": "Laadstroom bij voordelig tarief"
+              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
             },
             "data_description": {
-              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden.",
-              "rolling_reduced_amps": "Standaard 6 A per fase. Bij meer dan 10% tot en met 30% korting op het rollend gemiddelde."
+              "rolling_price_hours": "Standaard 168 uur, 0 schakelt uit. De planning kiest maximaal 4, 8 of 16 kwartieren bij meer dan 10, 30 of 50% korting. Maximaal 16 A. Een eigen opdracht gaat voor."
             }
           },
           "charger_connections": {
@@ -105,12 +103,10 @@
             "name": "Elektriciteitsprijs",
             "data": {
               "price_entity": "Tariefbron",
-              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)",
-              "rolling_reduced_amps": "Laadstroom bij voordelig tarief"
+              "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
             },
             "data_description": {
-              "rolling_price_hours": "Standaard 168 uur (7 dagen). Voer 0 in om dit uit te schakelen. De autolimiet blijft gelden.",
-              "rolling_reduced_amps": "Standaard 6 A per fase. Bij meer dan 10% tot en met 30% korting op het rollend gemiddelde."
+              "rolling_price_hours": "Standaard 168 uur, 0 schakelt uit. De planning kiest maximaal 4, 8 of 16 kwartieren bij meer dan 10, 30 of 50% korting. Maximaal 16 A. Een eigen opdracht gaat voor."
             }
           },
           "charger_connections": {
@@ -197,7 +193,6 @@
     },
     "error": {
       "rolling_price_source_required": "Kies een bron met kwartierprijzen en voer hele uren in.",
-      "rolling_reduced_amps_invalid": "Kies een hele laadstroom tussen 6 en 16 A.",
       "preview_source": "Kies een bestaande bronentiteit; AdaptiveCharge-uitvoer kan geen eigen invoer zijn."
     }
   },
@@ -311,6 +306,22 @@
       },
       "planning": {
         "name": "Laadplanning"
+      },
+      "price_plan": {
+        "name": "Automatische laadplanning",
+        "state": {
+          "disabled": "Prijsregeling uit",
+          "request": "Eigen opdracht heeft voorrang",
+          "stopped": "Gepauzeerd tot Start of opnieuw aansluiten",
+          "master_off": "Hoofdschakelaar uit",
+          "waiting_data": "Wacht op gegevens",
+          "disconnected": "Geen auto aangesloten",
+          "no_slots": "Geen kwartieren geselecteerd",
+          "scheduled": "Ingepland · eigen Start gaat voor",
+          "selected": "Kwartier gekozen · wacht op laadbewijs",
+          "charging": "Automatisch laden gemeten",
+          "check_charger": "Controleer de laadpaal"
+        }
       }
     },
     "binary_sensor": {

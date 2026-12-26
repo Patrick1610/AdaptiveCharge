@@ -9,7 +9,7 @@ BANNER={
 {% if is_state('binary_sensor.enphase_preview_control_active', 'off') and state_attr('sensor.enphase_preview_preview', 'read_only') == true %}
 **Hoofdschakelaar uit — alleen meerekenen.**
 {% elif is_state('binary_sensor.enphase_preview_control_active', 'on') %}
-**Hoofdschakelaar aan.** Alleen een eigen Start geeft een laadopdracht.
+**Hoofdschakelaar aan.** Goedkoop laden kan automatisch. Start opdracht gaat voor.
 {% else %}
 **Besturing wacht op bevestiging of afronding.**
 {% endif %}
@@ -17,6 +17,35 @@ De oude bediening staat onder [EV laden](/dashboard-stormbreaker).
 Alleen één regeling mag de laadpaal besturen. Stop beëindigt de opdracht;
 een fasepauze of nulvermogen doet dat niet.'''
 }
+PRICE_PLAN = {'type': 'markdown', 'content': '''## Goedkoop laden zonder opdracht
+{% set e = 'sensor.enphase_automatische_laadplanning' %}
+{% set q = state_attr(e, 'quarters') or [] %}
+{% set mean = state_attr(e, 'mean_eur_kwh') %}
+{% set until = state_attr(e, 'published_until') %}
+**{{ state_translated(e) if has_value(e) else 'Wacht op de prijsplanning' }}**
+
+**Start opdracht** gaat voor. Je kunt direct je eigen doel en vertrektijd kiezen.
+{% if mean is number and until is number %}
+
+{{ state_attr(e, 'hours') }} uur gemiddeld · {{ ('%.2f' | format(mean * 100)) | replace('.', ',') }} ct/kWh.
+Prijzen bekend tot {{ until | timestamp_custom('%d-%m %H:%M') }}.
+{% endif %}
+{% if q %}
+
+**Prijsadvies · {{ q | count }} kwartieren · maximaal 16 A**
+{% if states(e) in ['stopped', 'master_off', 'request', 'disconnected', 'waiting_data', 'check_charger'] %}Alleen ter informatie. Deze selectie start nu geen laadsessie.
+{% endif %}
+
+| Datum | Tijd | ct/kWh |
+|:---|:---|---:|
+{% for s in q -%}
+| {{ s.start | timestamp_custom('%d-%m') }} | {{ s.start | timestamp_custom('%H:%M') }}–{{ s.end | timestamp_custom('%H:%M') }} | {{ ('%.2f' | format(s.price_eur_kwh * 100)) | replace('.', ',') }} |
+{% endfor %}
+{% elif state_attr(e, 'reason') == 'incomplete_rolling_price_history' %}
+Nog {{ state_attr(e,'required_quarters') - state_attr(e,'known_quarters') }} kwartieren historie nodig.
+{% elif mean is number %}
+Geen extra kwartieren geselecteerd.
+{% endif %}'''}
 WARNINGS={
  'vehicle_measurement_stale_or_time_unknown':'Voertuigmeting is verouderd of de meettijd ontbreekt.',
  'invalid_price_rows':'Er zijn geen bruikbare stroomtarieven. Manual wacht; Green mag doorlopen.',
@@ -105,7 +134,7 @@ def build() -> dict:
      ('Stormbreaker','tesla','sensor.stormbreaker_preview','number.stormbreaker_preview_range_target','datetime.stormbreaker_preview_departure','number.stormbreaker_soc_return_threshold'),
      ('Éowyn · ID.3','id3','sensor.eowyn_id_3_preview','number.eowyn_id_3_preview_range_target','datetime.eowyn_id_3_preview_departure','number.eowyn_id_3_soc_return_threshold'),
     ]
-    overview=[BANNER,{'type':'entities','title':'Hoofdschakelaar · laadpaal','show_header_toggle':False,'entities':[
+    overview=[BANNER,PRICE_PLAN,{'type':'entities','title':'Hoofdschakelaar · laadpaal','show_header_toggle':False,'entities':[
      {'entity':'switch.enphase_preview_control_master','name':'AdaptiveCharge-besturing'},
     ]},md('''### Besturing
     {% set e = 'sensor.enphase_preview_preview' %}
@@ -154,7 +183,7 @@ def build() -> dict:
        {'entity':droop,'name':'Terugval voor bijladen · procentpunt'},
        {'entity':'button.'+('stormbreaker' if path=='tesla' else 'eowyn_id_3')+'_start','name':'Start opdracht'},
        {'entity':'button.'+('stormbreaker' if path=='tesla' else 'eowyn_id_3')+'_stop','name':'Stop opdracht'},
-      ]},planning(sensor)
+      ]},PRICE_PLAN,planning(sensor)
      ]})
     return {'title':'EV · AdaptiveCharge','views':views}
 

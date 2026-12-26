@@ -247,20 +247,38 @@ zodra het hele prijsvenster bekend is. De bron moet kwartierprijzen
 publiceren. Een bestaande laadpaal neemt de instelling over zodra je de
 prijsconfiguratie opslaat.
 
-Met de hoofdschakelaar aan kan een aangesloten auto laden zodra de all-in prijs
-van het lopende kwartier meer dan 10% onder het gemiddelde ligt. De Enphase IQ EV
-Charger krijgt standaard maximaal 6 A. Stel onder **Elektriciteitsprijs** de
-**Laadstroom bij voordelig tarief** in, van 6 t/m 16 A. Bestaande installaties
-zonder deze instelling krijgen bij de update ook 6 A. Bij een prijs die meer dan
-30% onder het gemiddelde ligt, vraagt AdaptiveCharge maximaal 16 A. Beide
-grenzen trekken de korting af van het gemiddelde op basis van de absolute waarde.
-Bij precies 10% blijft de automatische start uit. Precies 30% geeft de lage stand. De paal
-moet de laadstroom via de Enphase-integratie kunnen regelen. De geldige instelling
-en grenzen van de paal begrenzen de gekozen stroom. De autolimiet en het ingestelde
-bereikdoel blijven gelijk. Een actieve vertrekopdracht heeft voorrang. Deze optie
-neemt in rust de plaats in van het afzonderlijke Green-prijsfilter.
+Vanaf 5.4 sorteert de prijsregeling alle gepubliceerde volledige kwartieren
+vanaf het lopende kwartier op all-in inkoopprijs. Bij gelijke prijs komt het
+vroegste eerst. De selectie mag over middernacht lopen en gaten bevatten.
+Het huidige gemiddelde wordt gebruikt voor de hele vooruitblik. Bij nieuwe
+prijzen en bij het verstrijken van een kwartier kan het advies veranderen.
 
-Bij een duurder kwartier of ontbrekend actueel tarief stopt AdaptiveCharge
+| Selectie | Vereiste korting op het gemiddelde | Voorbeeld bij 40 ct/kWh |
+| --- | --- | --- |
+| Maximaal 4 | Elk gekozen kwartier meer dan 10% | Onder 36 ct |
+| 8 | Ook het achtste meer dan 30% | Onder 28 ct |
+| 16 | Ook het zestiende meer dan 50% | Onder 20 ct |
+
+De grenzen zijn strikt en trekken de korting af van het gemiddelde op basis
+van de absolute waarde. Ook bij negatieve prijzen geldt het maximum van 16.
+De laadpaal telt elk automatisch vrijgegeven kwartier één keer mee tot het
+einde van de bij vrijgave gepubliceerde reeks. Bij herberekening gaan deze
+verstreken plaatsen van elk maximum af. Dit blijft bewaard bij opnieuw
+aansluiten, herstart en een nieuwe publicatie. Een gedeeltelijk benut kwartier
+telt volledig mee. Alleen kijken naar de planning verbruikt geen plaatsen.
+
+**Automatische laadplanning** toont de status en de chronologische lijst
+`quarters` met tijdstempels in seconden, prijs en rang. De kaart toont lokale
+tijden. Bij een eigen opdracht toont de lijst de prijsopties ter informatie.
+**Start opdracht** neemt de planning over met de gebruikelijke controles.
+Een Stop blijft gelden tot een eigen Start of een nieuwe aansluiting.
+De prijsregeling kan alleen starten met de hoofdschakelaar aan en een
+aangesloten auto. Zij vraagt maximaal 16 A per fase binnen de huidige grenzen
+van de paal. De vroegere instelling voor een lager tariefvermogen vervalt.
+Het bereikdoel en de autolimiet blijven gelijk. Deze optie neemt in rust
+de plaats in van het afzonderlijke Green-prijsfilter.
+
+Buiten een geselecteerd kwartier of bij ontbrekend actueel tarief stopt AdaptiveCharge
 zijn eigen lading en houdt de paal op dezelfde aansluiting uit om hervatten door
 Slim of Green te voorkomen. Bij nieuwe goedkope kwartieren kan het laden daarna
 vanzelf hervatten. Bij een verandering van laadstroom wacht AdaptiveCharge op
@@ -276,7 +294,7 @@ De bestaande maximale duur voor Handmatig geldt ook bij automatisch bijladen.
 Als Home Assistant uitvalt, blijft de auto zijn eigen limiet bewaken. De software
 kan dan pas bij herstel opnieuw op de kwartierprijs reageren.
 De laadpaalsensor toont de actuele prijs en het gemiddelde onder
-`rolling_price_policy`, samen met de 16 A-grens en de prijsafhankelijke stroomvraag.
+`rolling_price_policy`, samen met de selectie en de gevraagde stroom.
 De laadstatus wordt op werkelijk vermogen gebaseerd.
 
 ### Herstel, vermogen en limietbeheer in 5.3.0b5

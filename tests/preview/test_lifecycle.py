@@ -62,7 +62,10 @@ async def test_full_setup_platforms_and_unload_are_read_only(tmp_path):
         assert e.state is ConfigEntryState.LOADED
         assert e.runtime_data.data["control_enabled"] is False
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),e.entry_id)
-        assert len(registered)==11
+        assert len(registered)==12
+        auto = next(item for item in registered if item.translation_key == "price_plan")
+        assert auto.domain == "sensor" and auto.config_subentry_id is None
+        assert hass.states.get(auto.entity_id).state == "disabled"
         permission = next(item for item in registered if item.translation_key == "raise_limit")
         assert permission.domain == "switch" and permission.config_subentry_id
         assert hass.states.get(permission.entity_id).state == "off"
@@ -123,20 +126,20 @@ async def test_range_number_uses_whole_kilometres_and_preserves_a_legacy_target(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_amps", [None, 9])
-async def test_minor_upgrade_saves_reduced_current_without_changing_existing_bindings(tmp_path, stored_amps):
+async def test_minor_upgrade_removes_reduced_current_without_changing_existing_bindings(tmp_path, stored_amps):
     hass = await make_hass(tmp_path)
     configured = entry()
     subentries = dict(configured.subentries)
     data = {**configured.data, "price_entity": "sensor.enever", "rolling_price_hours": 168}
     if stored_amps is not None:
         data["rolling_reduced_amps"] = stored_amps
-    object.__setattr__(configured, "minor_version", 2)
+    object.__setattr__(configured, "minor_version", 3 if stored_amps else 2)
     object.__setattr__(configured, "data", MappingProxyType(data))
     try:
         await hass.config_entries.async_add(configured)
         await hass.async_block_till_done()
-        assert configured.state is ConfigEntryState.LOADED and configured.minor_version == 3
-        assert dict(configured.data) == {**data, "rolling_reduced_amps": stored_amps or 6}
+        assert configured.state is ConfigEntryState.LOADED and configured.minor_version == 4
+        assert dict(configured.data) == {k: v for k, v in data.items() if k != "rolling_reduced_amps"}
         assert dict(configured.subentries) == subentries
     finally:
         await hass.config_entries.async_unload(configured.entry_id)
@@ -165,13 +168,13 @@ async def test_upgrade_removes_only_the_historical_charger_bindings(tmp_path, so
     try:
         await hass.config_entries.async_add(configured)
         await hass.async_block_till_done()
-        assert configured.state is ConfigEntryState.LOADED and configured.minor_version == 3
+        assert configured.state is ConfigEntryState.LOADED and configured.minor_version == 4
         assert dict(configured.subentries) == subentries
         removed = {"connection_attribute", "mode_entity", "charging_entity"}
         if source_type != "live_source":
             removed.add("connection_entity")
         expected = {key: value for key, value in data.items() if key not in removed}
-        assert dict(configured.data) == {**expected, "rolling_reduced_amps": 6}
+        assert dict(configured.data) == expected
     finally:
         await hass.config_entries.async_unload(configured.entry_id)
         await hass.async_stop()
@@ -219,7 +222,7 @@ async def test_real_config_and_vehicle_subentry_flows(tmp_path):
         assert len(configured.subentries)==1
         assert configured.state is ConfigEntryState.LOADED
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id)
-        assert len(registered)==11 and sum(e.config_subentry_id is not None for e in registered)==8
+        assert len(registered)==12 and sum(e.config_subentry_id is not None for e in registered)==8
         subentry_id=next(iter(configured.subentries))
         own=next(e.entity_id for e in registered if e.domain=="sensor")
         rejected=await hass.config_entries.subentries.async_init((configured.entry_id,"vehicle"),context={"source":"user"},data={**vehicle,"soc_entity":own})
@@ -247,7 +250,7 @@ async def test_real_config_and_vehicle_subentry_flows(tmp_path):
         hass.config_entries.async_remove_subentry(configured,subentry_id)
         await hass.async_block_till_done()
         assert configured.state is ConfigEntryState.LOADED and not configured.subentries
-        assert len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id))==3
+        assert len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id))==4
     finally:
         await hass.async_block_till_done()
         for configured in hass.config_entries.async_entries(DOMAIN):
@@ -272,7 +275,7 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         assert layout["tariff_settings"]["expanded"] is False
         initial_values = form_values(layout.values())
         assert initial_values["price_source"]["rolling_price_hours"] == 168
-        assert initial_values["price_source"]["rolling_reduced_amps"] == 6
+        assert "rolling_reduced_amps" not in initial_values["price_source"]
         assert initial_values["planning_settings"]["power_kw"] == 11
         assert initial_values["tariff_settings"]["price_attribute"] == "data"
         tariff_fields = {field["name"]: field for field in layout["tariff_settings"]["schema"]}
@@ -303,7 +306,7 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         await hass.async_block_till_done()
         old = dict(configured.data)
         assert old["rolling_price_hours"] == 168
-        assert old["rolling_reduced_amps"] == 6
+        assert "rolling_reduced_amps" not in old
         old["installation_note"] = "Retain settings from other versions"
         hass.config_entries.async_update_entry(configured, data=old)
         await hass.async_block_till_done()
@@ -352,16 +355,11 @@ async def test_charger_form_round_trip_preserves_flat_settings_and_folds_section
         assert configured.data["legacy_master_entity"] == legacy["legacy_master_entity"]
         assert configured.data["price_entity"] == "sensor.enever"
         form = await flow.async_init(DOMAIN, context=context)
-        rejected = await flow.async_configure(form["flow_id"], {**basic, "enphase_profile": "ai_optimisation",
-            "price_source": {"price_entity": "sensor.enever", "rolling_reduced_amps": 6.5}})
-        assert rejected["errors"] == {"base": "rolling_reduced_amps_invalid"}
-        assert configured.data["rolling_reduced_amps"] == 6
-        form = await flow.async_init(DOMAIN, context=context)
         await flow.async_configure(form["flow_id"], {**basic, "enphase_profile": "ai_optimisation",
-            "price_source": {"price_entity": "sensor.enever", "rolling_price_hours": 24, "rolling_reduced_amps": 10}})
+            "price_source": {"price_entity": "sensor.enever", "rolling_price_hours": 24}})
         await hass.async_block_till_done()
         assert configured.data["rolling_price_hours"] == 24
-        assert configured.data["rolling_reduced_amps"] == 10
+        assert "rolling_reduced_amps" not in configured.data
         form = await flow.async_init(DOMAIN, context=context)
         await flow.async_configure(form["flow_id"], {**basic, "enphase_profile": "ai_optimisation", "price_source": {}})
         await hass.async_block_till_done()

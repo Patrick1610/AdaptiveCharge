@@ -1,4 +1,4 @@
-# AdaptiveCharge 5.3 — laadplanning en goedkoop laden
+# AdaptiveCharge 5.4 — laadplanning en goedkoop laden
 
 Deze beta bundelt planning rond een gedeelde laadpaal met afzonderlijke
 voertuigprofielen met twee manieren om bereik te berekenen. Kies bij de laadpaal
@@ -12,12 +12,13 @@ Bij een vertrek buiten de bekende tarieven kiest vroege inkoop alleen kwartieren
 onder dat gemiddelde minus een instelbare centaftrek. Noodzakelijk deadline-laden
 houdt voorrang. Zie [economische planning](docs/ECONOMISCHE_PLANNING.md).
 
-Met [**Goedkoop laden zonder opdracht**](docs/CONTROL.md#goedkoop-laden-zonder-opdracht)
-laadt de auto standaard met 6 A per fase bij meer dan 10% korting ten opzichte
-van de voorgaande 168 uur (672 kwartieren). Boven 30% korting vraagt de paal
-maximaal 16 A. Bij een gemiddelde van 40 ct/kWh begint automatisch bijladen
-onder 36 ct/kWh en geldt vol vermogen onder 28 ct/kWh. Een actieve opdracht
-heeft voorrang. De hoofdschakelaar en autolimiet blijven gelden.
+[**Goedkoop laden zonder opdracht**](docs/CONTROL.md#goedkoop-laden-zonder-opdracht)
+kiest de goedkoopste losse kwartieren uit alle gepubliceerde tarieven vanaf nu.
+Bij meer dan 10%, 30% of 50% korting op de voorgaande 168 uur zijn er maximaal
+4, 8 of 16 kwartieren beschikbaar. De laadpaal vraagt maximaal 16 A per fase.
+De sensor **Automatische laadplanning** toont de selectie ook in rust.
+**Start opdracht** heeft altijd voorrang op dit prijsadvies. Een eerdere Stop,
+de hoofdschakelaar, de laadpaalgrenzen en de autolimiet blijven gelden.
 
 **Limiet verhogen** staat per auto standaard uit. Een bestaand maximum van
 85% telt ook als je dit vóór Start in de auto hebt ingesteld. Vraagt je doel

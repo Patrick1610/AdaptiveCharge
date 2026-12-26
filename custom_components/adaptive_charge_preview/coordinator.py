@@ -19,12 +19,12 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .const import AI_OPTIMISATION, DEFAULT_ROLLING_REDUCED_AMPS, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
+from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
 from .const import (MISSING_PRICE_RECHECK_SECONDS, RATE_MIN_SAMPLES,
                     RATE_SAMPLE_INTERVAL, RATE_SETTLE_SECONDS, RATE_WINDOW)
 from .core.models import Tariff, VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
 from .core.planner import plan
-from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy, rolling_reduced_amps
+from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
 from .core.session import Session
 from .control import ChargerControl
 from .price_history import recorded_import_quarters
@@ -60,6 +60,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._rates: dict[str, dict[str, Any]] = {}
         self._delivery_low: dict[str,dict[str,Any]] = {}
         self._price_history: dict[int, float] = {}
+        # Quarter start -> last published end at the time of this automatic grant.
+        self._price_grants: dict[int, int] = {}
         self._missing_until: dict[int, float] = {}
         self._backfill_quarter: int | None = None
         self._price_history_task: asyncio.Task[None] | None = None
@@ -86,8 +88,24 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._price_history.update(quotes)
         self._price_history = {start: price for start, price in self._price_history.items()
                                if now - (MAX_ROLLING_PRICE_HOURS + 1) * 3600 <= start <= now + MAX_HORIZON_SECONDS}
-        reduced_amps = rolling_reduced_amps(self.entry.data.get("rolling_reduced_amps")) or DEFAULT_ROLLING_REDUCED_AMPS
-        return rolling_import_policy(quotes, self._price_history, now, hours, reduced_amps=reduced_amps)
+        quarter = int(now // PRICE_QUARTER_SECONDS) * PRICE_QUARTER_SECONDS
+        self._price_grants = {t: end for t, end in self._price_grants.items() if end > quarter}
+        used = sum(t < quarter for t in self._price_grants)
+        return rolling_import_policy(quotes, self._price_history, now, hours, used=used)
+
+    def reserve_price_quarter(self, policy: dict[str, Any]) -> int | None:
+        """Charge a place once, whether starting or continuing in this quarter."""
+        if not policy.get("eligible"):
+            return None
+        start = policy["quarter_end"] - PRICE_QUARTER_SECONDS
+        if start in self._price_grants:
+            return None
+        self._price_grants[start] = policy["published_until"]
+        return start
+
+    def cancel_price_reservation(self, start: int) -> None:
+        """Undo only a new reservation whose dispatch was definitely refused."""
+        self._price_grants.pop(start, None)
 
     async def _async_backfill_price_history(self, hours: int) -> None:
         """Recover missing quarters without blocking setup or charger commands."""
@@ -158,6 +176,13 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._price_history = {int(start): float(price) for start, price in prices.items()
                                    if isinstance(start, str) and start.isascii() and start.isdecimal()
                                    and len(start) <= 12 and finite(price) is not None}
+        grants = stored.get("price_grants")
+        if isinstance(grants, dict):
+            self._price_grants = {int(t): end for t, end in grants.items()
+                                  if isinstance(t, str) and t.isascii() and t.isdecimal() and len(t) <= 12
+                                  and type(end) is int and int(t) < end and len(str(end)) <= 12
+                                  and not int(t) % PRICE_QUARTER_SECONDS
+                                  and not end % PRICE_QUARTER_SECONDS}
         self.control.restore(stored.get("control"))
         for vehicle_id, data in stored.get("sessions", {}).items():
             if vehicle_id not in self.profiles:
@@ -365,7 +390,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return data
 
     def _store_data(self) -> dict[str, Any]:
-        return {"values": deepcopy(self.values), "sessions": {k: s.as_dict() for k, s in self.sessions.items()}, "references":deepcopy(self.references), "reference_times":deepcopy(self.reference_times), "generation": self.generation, "suppressed_token": self.suppressed_token, "control": self.control.as_dict(), "price_history": {str(start): price for start, price in self._price_history.items()}, "price_history_binding": self._price_binding()}
+        return {"values": deepcopy(self.values), "sessions": {k: s.as_dict() for k, s in self.sessions.items()}, "references":deepcopy(self.references), "reference_times":deepcopy(self.reference_times), "generation": self.generation, "suppressed_token": self.suppressed_token, "control": self.control.as_dict(), "price_history": {str(start): price for start, price in self._price_history.items()}, "price_history_binding": self._price_binding(),
+                "price_grants": {str(t): end for t, end in self._price_grants.items()}}
 
     async def _save(self, *, immediate: bool = False) -> None:
         """Bound routine persistence to 60 seconds; do not re-arm its timer."""
@@ -380,6 +406,11 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self.control.drain_events()
             result = await self._observe()
             await self.control.step(result, dt_util.utcnow().timestamp())
+            charge = self.control.price_charge
+            new_grant = None
+            if charge and charge["phase"] in ("manual", "charging") and not result.get("active_vehicle"):
+                new_grant = self.reserve_price_quarter(result["rolling_price_policy"])
+            result["charger_connected"] = boolean(state(self.hass, self.entry.data.get("plug_entity")))
             result.update(control_enabled=self.control.enabled, read_only=not self.control.enabled and not self.control.owned_manual and not self.control.has_limits and not self.control.green_hold and not self.control.pending and not self.control.ai_stop_latched and not self.control.price_charge, control_status=self.control.status, control_fault=self.control.fault, control_pending=deepcopy(self.control.pending), limit_audit=deepcopy(self.control.limit_audit),economic_pause=deepcopy(self.control.green_hold),economic_pause_audit=deepcopy(self.control.pause_audit),idle_green_blocked=self.control.idle_blocked,command_generation=self.generation,integration_version=VERSION,
                           unmetered_exposure_upper_kwh=(self.control.grant or {}).get("unmetered_exposure_kwh",0),
                           owned_manual=self.control.owned_manual,limit_cleanup_pending=self.control.has_limits,
@@ -398,7 +429,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if row.get("phase") == "would_boost" and self.control.enabled:
                         row["phase"] = "charging" if result["physical"]["positive"] and self.control.owned_manual and self.control.pending is None else "paused"
             self._delivery_diagnostics(result,dt_util.utcnow().timestamp())
-            await self._save()
+            await self._save(immediate=new_grant is not None)
             return result
 
     def _delivery_diagnostics(self, result: dict[str,Any], now: float) -> None:
