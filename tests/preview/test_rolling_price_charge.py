@@ -71,8 +71,8 @@ def test_full_rolling_window_excludes_the_current_quarter_and_accepts_negative_p
 
 
 @pytest.mark.parametrize("average,current,amps", [
-    (.40, .40, 0), (.40, .39, 0), (.40, .36, 0), (.40, .359, 16), (.40, .28, 16), (.40, .279, 16),
-    (-.04, -.04, 0), (-.04, -.05, 16), (-.04, -.044, 0), (-.04, -.052, 16), (-.04, -.053, 16), (0, -.01, 16),
+    (.40, .40, 0), (.40, .39, 0), (.40, .360001, 0), (.40, .36, 16), (.40, .359, 16), (.40, .28, 16), (.40, .279, 16),
+    (-.04, -.04, 16), (-.04, -.05, 16), (-.04, -.044, 16), (-.04, -.052, 16), (-.04, -.053, 16), (0, -.01, 16),
 ])
 def test_price_thresholds(average, current, amps):
     quarter = 1_800_000_000
@@ -829,16 +829,16 @@ async def test_explicit_departure_request_takes_priority_over_cheap_charging(tmp
         await close(hass, c)
 
 
-def ranked(prices, *, used=0, mean=.40):
+def ranked(prices, *, used=0, mean=.40, strategy="conservative"):
     """Start late in the evening with seven complete days of earlier rates."""
     q = int(datetime(2026, 12, 26, 22, 30, tzinfo=timezone.utc).timestamp())
     return rolling_import_policy({q + i * 900: p for i, p in enumerate(prices)},
-                                 {t: mean for t in range(q - 604800, q, 900)}, q + 100, 168, used=used)
+                                 {t: mean for t in range(q - 604800, q, 900)}, q + 100, 168, used=used, strategy=strategy)
 
 
-@pytest.mark.parametrize("price,count", [(.36, 0), (.35, 4), (.28, 4), (.27, 8),
-                                          (.20, 8), (.19, 16), (-.01, 16)])
-def test_rank_limits_strict_discount_and_ties(price, count):
+@pytest.mark.parametrize("price,count", [(.361, 0), (.36, 4), (.35, 4), (.28, 8), (.27, 8),
+                                          (.20, 16), (.19, 16)])
+def test_rank_limits_inclusive_discount_and_ties(price, count):
     plan = ranked([price] * 96)
     assert plan["tier"] == count
     assert len(plan["quarters"]) == count
@@ -854,7 +854,7 @@ def test_sort_across_midnight_no_adjacency_no_expensive_fill():
     assert len(ranked([.12] * 7 + [.32] * 22)["quarters"]) == 4
     assert len(ranked([.12] * 15 + [.23] * 22)["quarters"]) == 8
     assert len(ranked([.34, .4, .45])["quarters"]) == 1
-    assert len(ranked([-.07] * 18, mean=-.04)["quarters"]) == 16
+    assert len(ranked([-.07] * 18, mean=-.04)["quarters"]) == 18
 
 
 def test_spent_places_are_not_refilled_and_no_hours_are_invented():
@@ -892,7 +892,7 @@ async def test_auto_plan_shows_cheaper_future_while_stopped_and_start_overrides(
 
 
 @pytest.mark.asyncio
-async def test_grants_persist_once_and_expire_only_at_published_end(tmp_path):
+async def test_grants_persist_once_until_new_complete_publication(tmp_path):
     hass, c, _, calls = await idle_charger(tmp_path, ai=True)
     try:
         prices(hass, .25)
@@ -911,7 +911,7 @@ async def test_grants_persist_once_and_expire_only_at_published_end(tmp_path):
         assert c._price_grants == {q: q+1800}
         assert c.rolling_policy(q)["used_quarters"] == 0
         assert c.rolling_policy(q+900, [])["used_quarters"] == 1
-        assert c.rolling_policy(q+1800, [])["used_quarters"] == 0
+        assert c.rolling_policy(q+1800, [])["used_quarters"] == 1
     finally:
         await close(hass, c)
 
@@ -1240,5 +1240,192 @@ async def test_legacy_handoff_cannot_override_newer_or_unproven_control(tmp_path
         with pytest.raises(ValueError, match="price_resume_"):
             await c.async_resume_price()
         assert price_plan_state(await tick(c, 3)) == "stopped" and not calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.parametrize("strategy,limits", [
+    ("conservative", (4, 8, 16)), ("balanced", (8, 12, 16)), ("active", (12, 20, 32)),
+])
+def test_each_strategy_ranks_once_with_independent_negative_prices(strategy, limits):
+    for price, limit in zip((.36, .28, .20), limits, strict=True):
+        for used in range(limit + 1):
+            plan = ranked([.41, price, -.001] * 40, strategy=strategy, used=used)
+            slots = plan["quarters"]
+            assert len(slots) == 40 + limit - used
+            assert plan["negative_quarters"] == 40
+            assert sorted(slot["rank"] for slot in slots) == list(range(1, len(slots)+1))
+            assert [slot["start"] for slot in slots] == sorted(set(slot["start"] for slot in slots))
+            assert [slot["price_eur_kwh"] for slot in slots if slot["rank"] > 40] == [price] * (limit-used)
+            assert not plan["eligible"]
+    assert len(ranked([.32] * 2, strategy=strategy)["quarters"]) == 2
+    assert len(ranked([.28] * (limits[1]-1), strategy=strategy)["quarters"]) == limits[0]
+    assert len(ranked([.20] * (limits[2]-1), strategy=strategy)["quarters"]) == limits[1]
+    assert ranked([0], used=limits[-1], strategy=strategy)["requested_amps"] == 0
+    assert ranked([-.01], used=limits[-1], strategy=strategy)["requested_amps"] == 16
+    assert not ranked([0], mean=0, strategy=strategy)["eligible"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("date,quarters", [("2026-03-29", 92), ("2026-10-25", 100), ("2026-12-28", 96)])
+async def test_new_publication_not_midnight_correction_or_replay_refreshes_budget(tmp_path, date, quarters):
+    from zoneinfo import ZoneInfo
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        await hass.config.async_update(time_zone="Europe/Amsterdam")
+        midnight = int(datetime.fromisoformat(date).replace(tzinfo=ZoneInfo("Europe/Amsterdam")).timestamp())
+        now = midnight - 8 * 3600
+        today = [Tariff(t, t+900, .3, 0, 0) for t in range(midnight-86400, midnight, 900)]
+        new = [Tariff(t, t+900, .1, 0, 0) for t in range(midnight, midnight+quarters*900, 900)]
+        assert c.rolling_policy(now, today)["publication_end"] == midnight
+        c._price_grants = {now-i*900: midnight for i in range(1, 5)}
+        assert c.rolling_policy(now, today + new[:7] + new[8:])["used_quarters"] == 4
+        plan = c.rolling_policy(now, today + new)
+        assert plan["publication_end"] == midnight + quarters*900
+        assert plan["used_quarters"] == 0 and len(plan["quarters"]) == 16
+        c._price_grants[now] = plan["published_until"]
+        corrected = new.copy()
+        corrected[0] = Tariff(midnight, midnight+900, .19, 0, 0)
+        for feed in (today, [], today + new, today + corrected, new):
+            again = c.rolling_policy(now+900, feed)
+            assert again["used_quarters"] == 1 and again["publication_end"] == plan["publication_end"]
+        assert c.rolling_policy(midnight, new)["used_quarters"] == 1
+        assert not calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_upgrade_switch_restart_preserve_stop_and_spent_allowance(tmp_path):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        q = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        prices(hass, .18)
+        await c.async_preview_action("stop", vehicle, {})
+        stored = c._store_data()
+        for key in ("price_enabled", "price_strategy", "price_publication"):
+            stored.pop(key)
+        stored["price_grants"] = {str(q - i*900): q+1800 for i in range(1, 5)}
+        await c.async_shutdown()
+        c = PreviewCoordinator(hass, c.entry)
+        c.store.async_load = AsyncMock(return_value=stored)
+        c.store.async_save = AsyncMock()
+        c.store.async_delay_save = Mock()
+        await c.async_initialize()
+        assert c.price_strategy == "conservative"
+        for option in ("balanced", "active", "conservative"):
+            await c.async_set_price_options(strategy=option)
+            assert c.rolling_policy(q)["used_quarters"] == 4
+            assert c._store_data()["price_strategy"] == option
+            assert price_plan_state(c.data) == "stopped"
+        with pytest.raises(ValueError):
+            await c.async_set_price_options(strategy="invalid")
+        await c.async_set_price_options(enabled=False)
+        await c.async_set_price_options(enabled=True)
+        assert c.control.idle_blocked and not calls and not c.sessions
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_negative_price_with_no_history_never_bypasses_master_or_stop(tmp_path):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        q = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        c._price_grants = {q-i*900: q+900 for i in range(1, 17)}
+        hass.states.async_set("sensor.price", -.01, {"data": [{"time": q, "price": -.01}]})
+        await c.control.set_enabled(False)
+        assert price_plan_state(await tick(c, 2)) == "master_off"
+        await c.control.set_enabled(True)
+        await c.async_set_price_options(enabled=False)
+        assert price_plan_state(await tick(c, 2)) == "disabled" and not calls
+        await c.async_set_price_options(enabled=True)
+        result = await tick(c, 4)
+        assert result["rolling_price_policy"]["mean_eur_kwh"] is None
+        assert price_plan_state(result) == "charging"
+        assert calls == [("mode", "Manual"), ("capped_start", 16)] and q not in c._price_grants
+        await c.async_preview_action("stop", vehicle, {})
+        assert price_plan_state(await tick(c, 5)) == "stopped"
+        assert calls[-1] == ("switch", "off") and len(c._price_grants) == 16
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_mode_keeps_plan_visible_and_does_not_spend_quarters(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .10)
+        before = hass.states.get("select.ev_mode")
+        hass.states.async_set("select.ev_mode", "unavailable")
+        result = await tick(c, 3)
+        assert price_plan_state(result) == "check_charger" and result["rolling_price_policy"]["quarters"]
+        assert not calls and not c._price_grants
+        hass.states.async_set("select.ev_mode", before.state, before.attributes)
+        assert price_plan_state(await tick(c, 4)) == "charging"
+        assert len(c._price_grants) == 1
+        await c.async_set_price_options(enabled=False)
+        await tick(c, 5)
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off"), ("mode", "Smart")]
+        assert c.control.enabled and not c.control.price_charge
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_strategy_switch_neither_targets_charger_nor_commits_on_failed_save(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        assert not c.control._targets({"entity_id": "select.test_price_strategy", "device_id": None,
+                                       "area_id": None, "label_id": None}, "switch.ev_charger")
+        previous = c.price_strategy
+        with patch.object(c.store, "async_save", side_effect=OSError("test")):
+            with pytest.raises(OSError):
+                await c.async_set_price_options(strategy="active", enabled=False)
+        assert c.price_strategy == previous and c.price_enabled and not calls
+    finally:
+        await close(hass, c)
+
+
+def test_first_partial_day_establishes_a_baseline_without_creating_an_extra_reset():
+    from custom_components.adaptive_charge_preview.core.economics import published_price_day
+    q = int(datetime(2026, 12, 27, 16, tzinfo=timezone.utc).timestamp())
+    midnight = q + 8*3600
+    partial = {q: .20}
+    assert published_price_day({}, q, "UTC", None) is None
+    assert published_price_day(partial, q, "UTC", None) == midnight
+    tomorrow = {t: .20 for t in range(midnight, midnight+86400, 900)}
+    assert published_price_day(tomorrow, q, "UTC", midnight) == midnight+86400
+
+
+@pytest.mark.asyncio
+async def test_switch_off_does_not_arm_green_pause_on_unowned_charging(tmp_path):
+    from .test_economics import idle_setup
+    hass, c, _, calls, _ = await idle_setup(tmp_path)
+    try:
+        object.__setattr__(c.entry, "data", MappingProxyType({**c.entry.data, "rolling_price_hours": 168}))
+        await c.async_set_price_options(enabled=False)
+        result = await tick(c, 4)
+        assert not result["economic_policy"]["enabled"] and not result["economic_policy"]["pause"]
+        assert not calls and not c.control.green_hold
+        assert hass.states.get("switch.ev_charger").state == "on"
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("price,offset", [(-999, 0), (-1, 0), (-.03, -900)])
+async def test_invalid_or_expired_negative_feed_cannot_start(tmp_path, price, offset):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        q = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        c._price_history[q] = -.05  # Even a cached negative quote cannot authorise a write.
+        hass.states.async_set("sensor.price", price, {"data": [{"time": q+offset, "price": price}]})
+        result = await tick(c, 4)
+        policy = result["rolling_price_policy"]
+        assert not calls and not c._price_grants and not policy["eligible"]
+        assert policy["requested_amps"] == 0 and not policy["quarters"]
+        assert price_plan_state(result) == "waiting_data"
+        assert not ranked([-999] * 96)["requested_amps"]
     finally:
         await close(hass, c)

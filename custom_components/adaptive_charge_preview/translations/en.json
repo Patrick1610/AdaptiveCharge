@@ -18,7 +18,7 @@
               "rolling_price_hours": "Charge below rolling average without a request (hours)"
             },
             "data_description": {
-              "rolling_price_hours": "Default 168 hours, 0 disables. Selects up to 4, 8 or 16 of the cheapest quarters at discounts over 10, 30 or 50%. Up to 16 A. Vehicle requests take priority."
+              "rolling_price_hours": "Reference period in hours (default 168, 0 disables). Choose the strategy on the charger device. Negative all-in rates are outside the allowance. Vehicle requests take priority."
             }
           },
           "charger_connections": {
@@ -106,7 +106,7 @@
               "rolling_price_hours": "Charge below rolling average without a request (hours)"
             },
             "data_description": {
-              "rolling_price_hours": "Default 168 hours, 0 disables. Selects up to 4, 8 or 16 of the cheapest quarters at discounts over 10, 30 or 50%. Up to 16 A. Vehicle requests take priority."
+              "rolling_price_hours": "Reference period in hours (default 168, 0 disables). Choose the strategy on the charger device. Negative all-in rates are outside the allowance. Vehicle requests take priority."
             }
           },
           "charger_connections": {
@@ -348,6 +348,9 @@
       },
       "control_master": {
         "name": "Control master"
+      },
+      "automatic_price": {
+        "name": "Automatic cheap charging"
       }
     },
     "button": {
@@ -359,6 +362,16 @@
       },
       "stop": {
         "name": "Stop"
+      }
+    },
+    "select": {
+      "price_strategy": {
+        "name": "Charging strategy",
+        "state": {
+          "conservative": "Conservative",
+          "balanced": "Balanced",
+          "active": "Active"
+        }
       }
     }
   },

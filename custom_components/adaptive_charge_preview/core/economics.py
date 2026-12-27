@@ -11,7 +11,8 @@ from datetime import datetime, timedelta, time
 from math import fsum, isfinite
 from zoneinfo import ZoneInfo
 
-from ..const import (PRICE_TIERS, EPSILON_KWH, MAX_HORIZON_SECONDS,
+from ..const import (DEFAULT_PRICE_STRATEGY, PRICE_DISCOUNTS, PRICE_STRATEGIES,
+                     EPSILON_KWH, MAX_HORIZON_SECONDS,
                      MAX_ROLLING_CHARGE_AMPS, PRICE_QUARTER_SECONDS)
 from .models import Plan, Tariff, Window
 from .planner import _short_gaps, _slots, deadline_fallback
@@ -71,6 +72,11 @@ def idle_green_policy(rows: list[Tariff], now: float, timezone: str, *, enabled:
             "reason": "export_above_known_day_mean" if pause else "green_economics_disabled" if not enabled else "economic_inputs_missing_green_allowed" if not valid else "green_export_not_above_mean"}
 
 
+def _valid_auto_price(price: float) -> bool:
+    """Exclude missing-value sentinels (-1, -999) from automatic import control."""
+    return isfinite(price) and price > -1.0
+
+
 def quarter_imports(rows: list[Tariff]) -> dict[int, float]:
     """Keep only unambiguous, complete published quarters."""
     ordered = sorted(rows, key=lambda row: row.start)
@@ -80,62 +86,84 @@ def quarter_imports(rows: list[Tariff]) -> dict[int, float]:
         int(row.start): row.buy
         for row in ordered
         if row.start % PRICE_QUARTER_SECONDS == 0 and row.end - row.start == PRICE_QUARTER_SECONDS
+        and _valid_auto_price(row.buy)
     }
 
 
+def published_price_day(quotes: dict[int, float], now: float, timezone: str, previous: int | None) -> int | None:
+    """Advance only on complete local days, with a baseline for truncated feeds."""
+    zone = ZoneInfo(timezone)
+    today = datetime.fromtimestamp(now, zone).date()
+    for day in (today + timedelta(days=1), today):
+        start = int(datetime.combine(day, time(), zone).timestamp())
+        end = int(datetime.combine(day + timedelta(days=1), time(), zone).timestamp())
+        if previous is not None and end <= previous:
+            return previous
+        if all(t in quotes and _valid_auto_price(quotes[t]) for t in range(start, end, PRICE_QUARTER_SECONDS)):
+            return end
+        # The very first feed can start at the current quarter. Treat it as
+        # today, so completing today won't reset and completing tomorrow will.
+        if previous is None and day == today and int(now // PRICE_QUARTER_SECONDS) * PRICE_QUARTER_SECONDS in quotes:
+            return end
+    return previous
+
+
 def _select_price_quarters(ranked: list[tuple[float, int]], thresholds: dict[int, float],
-                           used: int) -> tuple[int, list[dict]]:
-    """Try the largest qualifying tier first. Only the smallest may be partial."""
+                           used: int) -> tuple[int, list[tuple[float, int]]]:
+    """Highest non-stacking allowance. Only the smallest may be partial."""
     for size, threshold in reversed(thresholds.items()):
         remaining = size - used
         if remaining <= 0:
             continue
-        selected = [(price, t) for price, t in ranked[:remaining] if price < threshold - 1e-9]
-        if not selected or (size != PRICE_TIERS[0][0] and len(selected) < remaining):
-            continue
-        slots = [{"start": t, "end": t + PRICE_QUARTER_SECONDS, "price_eur_kwh": price, "rank": rank}
-                 for rank, (price, t) in enumerate(selected, 1)]
-        return size, sorted(slots, key=lambda slot: slot["start"])
+        selected = [(p, t) for p, t in ranked[:remaining] if p <= threshold + 1e-12]
+        if selected and (size == next(iter(thresholds)) or len(selected) == remaining):
+            return size, selected
     return 0, []
 
 
 def rolling_import_policy(live: dict[int, float], history: dict[int, float], now: float, hours: int,
-                          *, used: int = 0) -> dict:
-    """Rank the live forward curve against a single trailing mean, on UTC quarters.
-
-    An upgrade to eight or sixteen requires the last slot of that tier to
-    qualify too. Already authorised quarters consume places in the ranking.
-    """
+                          *, used: int = 0, strategy: str = DEFAULT_PRICE_STRATEGY) -> dict:
+    """Rank all known quarters. Negative imports never consume regular places."""
     step = PRICE_QUARTER_SECONDS
     quarter = int(now // step) * step
     previous = range(quarter - hours * 3600, quarter, step)
-    prices = [history[t] for t in previous if t in history and isfinite(history[t])]
+    prices = [history[t] for t in previous if t in history and _valid_auto_price(history[t])]
     mean = fsum(p / len(previous) for p in prices) if previous and len(prices) == len(previous) else None
     ranked = sorted((p, t) for t, p in live.items()
-                    if t >= quarter and t % step == 0 and isfinite(p))
+                    if t >= quarter and t % step == 0 and _valid_auto_price(p))
     through = max((t + step for _, t in ranked), default=None)
     current = live.get(quarter)
-    if current is not None and not isfinite(current):
+    if current is not None and not _valid_auto_price(current):
         current = None
-    thresholds = {size: mean - discount * abs(mean) for size, discount in PRICE_TIERS} if mean is not None else {}
-    capacity, slots = _select_price_quarters(ranked, thresholds, used)
+    limits = PRICE_STRATEGIES[strategy]
+    thresholds = {size: mean - discount * abs(mean)
+                  for size, discount in zip(limits, PRICE_DISCOUNTS, strict=True)} if mean is not None and mean > 0 else {}
+    negative = [(p, t) for p, t in ranked if p < 0]
+    capacity, selected = _select_price_quarters(ranked[len(negative):], thresholds, used)
+    slots = [{"start": t, "end": t + step, "price_eur_kwh": p, "rank": rank}
+             for rank, (p, t) in enumerate(negative + selected, 1)]
+    slots.sort(key=lambda slot: slot["start"])
     eligible = bool(slots and slots[0]["start"] == quarter)
     if current is None:
         reason = "current_quarter_price_missing"
+    elif current < 0:
+        reason = "negative_import_price"
     elif mean is None:
         reason = "incomplete_rolling_price_history"
     elif eligible:
         reason = "selected_cheap_quarter"
-    elif current >= thresholds[4] - 1e-9:
+    elif not thresholds or current > thresholds[limits[0]] + 1e-12:
         reason = "at_or_above_rolling_threshold"
     else:
         reason = "outside_cheapest_quarters"
     return {
         "enabled": True, "hours": hours, "quarter_end": quarter + step,
         "current_eur_kwh": current, "mean_eur_kwh": mean,
-        "start_below_eur_kwh": thresholds.get(4),
+        "strategy": strategy, "tier_limits": list(limits), "negative_quarters": len(negative),
+        "start_below_eur_kwh": thresholds.get(limits[0]),
         "eight_below_eur_kwh": thresholds.get(8),
         "sixteen_below_eur_kwh": thresholds.get(16),
+        "discount_thresholds_eur_kwh": [thresholds.get(n) for n in limits],
         "requested_amps": MAX_ROLLING_CHARGE_AMPS if eligible else 0,
         "known_quarters": len(prices), "required_quarters": len(previous),
         "below_mean": current is not None and mean is not None and current < mean - 1e-9,

@@ -18,7 +18,7 @@
               "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
             },
             "data_description": {
-              "rolling_price_hours": "Standaard 168 uur, 0 schakelt uit. De planning kiest maximaal 4, 8 of 16 kwartieren bij meer dan 10, 30 of 50% korting. Maximaal 16 A. Een eigen opdracht gaat voor."
+              "rolling_price_hours": "Referentieperiode in uren (standaard 168, 0 schakelt uit). Kies de laadstrategie op het laadpaalapparaat. Negatieve all-inprijzen tellen niet mee voor het maximum. Een eigen opdracht gaat voor."
             }
           },
           "charger_connections": {
@@ -106,7 +106,7 @@
               "rolling_price_hours": "Goedkoop laden zonder opdracht (uren prijsvenster)"
             },
             "data_description": {
-              "rolling_price_hours": "Standaard 168 uur, 0 schakelt uit. De planning kiest maximaal 4, 8 of 16 kwartieren bij meer dan 10, 30 of 50% korting. Maximaal 16 A. Een eigen opdracht gaat voor."
+              "rolling_price_hours": "Referentieperiode in uren (standaard 168, 0 schakelt uit). Kies de laadstrategie op het laadpaalapparaat. Negatieve all-inprijzen tellen niet mee voor het maximum. Een eigen opdracht gaat voor."
             }
           },
           "charger_connections": {
@@ -348,6 +348,9 @@
       },
       "control_master": {
         "name": "Control master"
+      },
+      "automatic_price": {
+        "name": "Automatisch goedkoop laden"
       }
     },
     "button": {
@@ -359,6 +362,16 @@
       },
       "stop": {
         "name": "Stop"
+      }
+    },
+    "select": {
+      "price_strategy": {
+        "name": "Laadstrategie",
+        "state": {
+          "conservative": "Terughoudend",
+          "balanced": "Gebalanceerd",
+          "active": "Actief"
+        }
       }
     }
   },

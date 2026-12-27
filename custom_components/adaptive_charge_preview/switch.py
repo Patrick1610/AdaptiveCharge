@@ -15,7 +15,7 @@ from .entity import PreviewEntity
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback) -> None:
     """One master for the shared charger, never one competing master per car."""
-    async_add_entities([ControlMaster(entry.runtime_data)])
+    async_add_entities([ControlMaster(entry.runtime_data), AutomaticPrice(entry.runtime_data)])
     for vehicle_id, profile in entry.runtime_data.profiles.items():
         if profile.get("limit_entity", "").startswith("number."):
             async_add_entities([RaiseLimit(entry.runtime_data, vehicle_id)], config_subentry_id=vehicle_id)
@@ -63,3 +63,27 @@ class ControlMaster(PreviewEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.coordinator.async_set_control_enabled(False)
+
+
+class AutomaticPrice(PreviewEntity, SwitchEntity):
+    """Enable cable-only charging independently of the charger master."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:ev-station"
+
+    def __init__(self, coordinator: PreviewCoordinator) -> None:
+        super().__init__(coordinator, "automatic_price")
+
+    @property
+    def available(self) -> bool:
+        return super().available and bool(self.coordinator.rolling_price_hours())
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.price_enabled
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_price_options(enabled=True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_price_options(enabled=False)

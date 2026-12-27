@@ -20,11 +20,11 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import AI_OPTIMISATION, DOMAIN, MAX_CLOCK_SKEW, MAX_EVSE_AGE, MAX_HORIZON_SECONDS, MAX_ROLLING_PRICE_HOURS, PRICE_QUARTER_SECONDS, SELF_CONSUMPTION, STORAGE_VERSION, VERSION
-from .const import (MISSING_PRICE_RECHECK_SECONDS, RATE_MIN_SAMPLES,
+from .const import (DEFAULT_PRICE_STRATEGY, PRICE_STRATEGIES, MISSING_PRICE_RECHECK_SECONDS, RATE_MIN_SAMPLES,
                     RATE_SAMPLE_INTERVAL, RATE_SETTLE_SECONDS, RATE_WINDOW)
 from .core.models import Tariff, VehicleConfig, VehicleSnapshot, demand, finite, observe_goal, valid_ac_capacity_ratio
 from .core.planner import plan
-from .core.economics import economic_plan, idle_green_policy, quarter_imports, rolling_import_policy
+from .core.economics import economic_plan, idle_green_policy, published_price_day, quarter_imports, rolling_import_policy
 from .core.session import Session
 from .control import ChargerControl
 from .price_history import recorded_import_quarters
@@ -60,7 +60,10 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._rates: dict[str, dict[str, Any]] = {}
         self._delivery_low: dict[str,dict[str,Any]] = {}
         self._price_history: dict[int, float] = {}
-        # Quarter start -> last published end at the time of this automatic grant.
+        self.price_strategy = DEFAULT_PRICE_STRATEGY
+        self.price_enabled = True
+        self._price_publication: int | None = None
+        # Preserve the 5.4 grant format for migration and audit.
         self._price_grants: dict[int, int] = {}
         self._missing_until: dict[int, float] = {}
         self._backfill_quarter: int | None = None
@@ -72,15 +75,15 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ("price_time_key", "time"), ("import_price_key", "price"), ("price_interval_min", 15),
         )] + [self.hass.config.time_zone]
 
-    def _rolling_price_hours(self) -> int:
+    def rolling_price_hours(self) -> int:
         hours = finite(self.entry.data.get("rolling_price_hours"))
         return int(hours) if hours is not None and 1 <= hours <= MAX_ROLLING_PRICE_HOURS and hours.is_integer() else 0
 
     def rolling_policy(self, now: float, rows: list[Tariff] | None = None) -> dict[str, Any]:
         """Refresh and evaluate the charger-level rolling import price."""
-        hours = self._rolling_price_hours()
+        hours = self.rolling_price_hours()
         if not hours:
-            return {"enabled": False, "below_mean": False}
+            return {"enabled": False, "below_mean": False, "strategy": self.price_strategy}
         if rows is None:
             rows = []
             price_rows(self.hass, self.entry.data, now, imports=rows)
@@ -89,13 +92,28 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._price_history = {start: price for start, price in self._price_history.items()
                                if now - (MAX_ROLLING_PRICE_HOURS + 1) * 3600 <= start <= now + MAX_HORIZON_SECONDS}
         quarter = int(now // PRICE_QUARTER_SECONDS) * PRICE_QUARTER_SECONDS
-        self._price_grants = {t: end for t, end in self._price_grants.items() if end > quarter}
+        # Only a complete, newer delivery day refreshes the allowance. A
+        # correction, midnight rollover, partial update or replay cannot mint it.
+        publication = published_price_day(quotes, now, self.hass.config.time_zone, self._price_publication)
+        if publication != self._price_publication:
+            if self._price_publication is not None:
+                self._price_grants.clear()
+            self._price_publication = publication
         used = sum(t < quarter for t in self._price_grants)
-        return rolling_import_policy(quotes, self._price_history, now, hours, used=used)
+        policy = rolling_import_policy(quotes, self._price_history, now, hours, used=used,
+                                       strategy=self.price_strategy)
+        policy["publication_end"] = self._price_publication
+        if (self._price_publication is not None and quarter >= self._price_publication
+                and not policy["quarters"] and policy["reason"] == "outside_cheapest_quarters"):
+            policy["reason"] = "awaiting_new_publication"
+        if not self.price_enabled:
+            policy.update(enabled=False, eligible=False, requested_amps=0, reason="price_control_disabled")
+        return policy
 
     def reserve_price_quarter(self, policy: dict[str, Any]) -> int | None:
         """Charge a place once, whether starting or continuing in this quarter."""
-        if not policy.get("eligible"):
+        if (not policy.get("eligible") or policy["current_eur_kwh"] < 0
+                or policy["publication_end"] != self._price_publication):
             return None
         start = policy["quarter_end"] - PRICE_QUARTER_SECONDS
         if start in self._price_grants:
@@ -183,6 +201,15 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                   and type(end) is int and int(t) < end and len(str(end)) <= 12
                                   and not int(t) % PRICE_QUARTER_SECONDS
                                   and not end % PRICE_QUARTER_SECONDS}
+        # Upgrades retain the old 4/8/16 caps until a strategy is selected.
+        strategy = stored.get("price_strategy", "conservative" if isinstance(grants, dict) else DEFAULT_PRICE_STRATEGY)
+        self.price_strategy = strategy if isinstance(strategy, str) and strategy in PRICE_STRATEGIES else "conservative"
+        self.price_enabled = stored.get("price_enabled", True) is True
+        publication = stored.get("price_publication")
+        if type(publication) is int and 0 < publication < 10**12 and not publication % PRICE_QUARTER_SECONDS:
+            self._price_publication = publication
+        elif "price_publication" not in stored and self._price_grants:
+            self._price_publication = max(self._price_grants.values())
         self.control.restore(stored.get("control"))
         for vehicle_id, data in stored.get("sessions", {}).items():
             if vehicle_id not in self.profiles:
@@ -212,7 +239,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         quarter = int(now // PRICE_QUARTER_SECONDS)
         if self._backfill_quarter == quarter or self._price_history_task and not self._price_history_task.done():
             return
-        if DATA_INSTANCE in self.hass.data and self.entry.data.get("price_entity") and (hours := self._rolling_price_hours()):
+        if DATA_INSTANCE in self.hass.data and self.entry.data.get("price_entity") and (hours := self.rolling_price_hours()):
             self._backfill_quarter = quarter
             self._price_history_task = self.entry.async_create_background_task(
                 self.hass, self._async_backfill_price_history(hours), "AdaptiveCharge restore recorded prices"
@@ -391,7 +418,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _store_data(self) -> dict[str, Any]:
         return {"values": deepcopy(self.values), "sessions": {k: s.as_dict() for k, s in self.sessions.items()}, "references":deepcopy(self.references), "reference_times":deepcopy(self.reference_times), "generation": self.generation, "suppressed_token": self.suppressed_token, "control": self.control.as_dict(), "price_history": {str(start): price for start, price in self._price_history.items()}, "price_history_binding": self._price_binding(),
-                "price_grants": {str(t): end for t, end in self._price_grants.items()}}
+                "price_publication": self._price_publication, "price_strategy": self.price_strategy,
+                "price_enabled": self.price_enabled, "price_grants": {str(t): end for t, end in self._price_grants.items()}}
 
     async def _save(self, *, immediate: bool = False) -> None:
         """Bound routine persistence to 60 seconds; do not re-arm its timer."""
@@ -480,6 +508,24 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async with self._lock:
             await self.control.resume_price()
         await self.async_request_refresh()
+
+    async def async_set_price_options(self, *, strategy: str | None = None, enabled: bool | None = None) -> None:
+        """Change only the charger price preference, never Master or user Stop."""
+        if strategy is not None and strategy not in PRICE_STRATEGIES:
+            raise ValueError("invalid_price_strategy")
+        async with self._lock:
+            # Commit the preference before it can affect the controller.
+            data = self._store_data()
+            if strategy is not None:
+                data["price_strategy"] = strategy
+            if enabled is not None:
+                data["price_enabled"] = enabled
+            await self.store.async_save(data)
+            self.price_strategy = data["price_strategy"]
+            self.price_enabled = data["price_enabled"]
+            self._delay_pending = False
+            self._last_saved = json.dumps(data, sort_keys=True, allow_nan=False)
+        await self.async_refresh()
 
     async def async_set_control_enabled(self, enabled: bool) -> None:
         """Persist the master; enabling alone cannot adopt a preview request."""
@@ -614,7 +660,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         result["observed_enphase_profile"] = self.control.observed_enphase_profile()
         result["economic_policy"] = idle_green_policy(rows,now,self.hass.config.time_zone,
             enabled=bool(idle_mode == "Green" and shared.get("economic_enabled") and shared.get("idle_green_price_filter")
-                         and not result["rolling_price_policy"]["enabled"]),export_known=export_known)
+                         and not self.rolling_price_hours()),export_known=export_known)
         result["economic_policy"]["warnings"] = list(price_warnings)
         for vehicle_id in self.profiles:
             profile = self.profile(vehicle_id)

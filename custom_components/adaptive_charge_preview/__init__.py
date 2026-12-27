@@ -16,7 +16,7 @@ from .coordinator import PreviewCoordinator
 from .sources import charger_settings
 from .tariffs import estimate_zonneplan_month
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.DATETIME, Platform.SWITCH, Platform.BUTTON]
+PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.NUMBER, Platform.DATETIME, Platform.SWITCH, Platform.SELECT, Platform.BUTTON]
 COMMAND_ACTIONS = ("start", "set_target", "stop", "follow_helpers")
 MONTH_ESTIMATE_ACTION = "estimate_zonneplan_month"
 

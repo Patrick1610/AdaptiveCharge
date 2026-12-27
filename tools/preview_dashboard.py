@@ -24,6 +24,10 @@ PRICE_PLAN = {'type': 'markdown', 'content': '''## Goedkoop laden zonder opdrach
 {% set until = state_attr(e, 'published_until') %}
 **{{ state_translated(e) if has_value(e) else 'Wacht op de prijsplanning' }}**
 
+{% set strategy = state_attr(e, 'strategy') %}
+{% if strategy in ['conservative','balanced','active'] %}
+{{ {'conservative':'Terughoudend','balanced':'Gebalanceerd','active':'Actief'}[strategy] }} · {{ state_attr(e,'used_quarters') }} kwartieren verbruikt sinds publicatie.
+{% endif %}
 **Start opdracht** gaat voor. Je kunt direct je eigen doel en vertrektijd kiezen.
 {% if mean is number and until is number %}
 
@@ -33,7 +37,7 @@ Prijzen bekend tot {{ until | timestamp_custom('%d-%m %H:%M') }}.
 {% if q %}
 
 **Prijsadvies · {{ q | count }} kwartieren · maximaal 16 A**
-{% if states(e) in ['stopped', 'master_off', 'request', 'disconnected', 'waiting_data', 'check_charger'] %}Alleen ter informatie. Deze selectie start nu geen laadsessie.
+{% if states(e) in ['disabled', 'stopped', 'master_off', 'request', 'disconnected', 'waiting_data', 'check_charger'] %}Alleen ter informatie. Deze selectie start nu geen laadsessie.
 {% endif %}
 
 | Datum | Tijd | ct/kWh |

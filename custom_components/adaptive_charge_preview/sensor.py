@@ -23,7 +23,7 @@ class PreviewSensor(PreviewEntity, SensorEntity):
     """Expose the complete current calculation as attributes."""
 
     _attr_icon = "mdi:calendar-search"
-    _unrecorded_attributes = frozenset({"observations", "plan", "session", "demand", "comparison"})
+    _unrecorded_attributes = frozenset({"observations", "plan", "session", "demand", "comparison", "rolling_price_policy"})
 
     def __init__(self, coordinator: PreviewCoordinator, vehicle_id: str | None = None) -> None:
         super().__init__(coordinator, "preview", vehicle_id)
@@ -58,9 +58,10 @@ def price_plan_state(row: dict[str, Any]) -> str:
         return "master_off"
     if row.get("idle_green_blocked") or row.get("ai_stop_latched"):
         return "stopped"
-    if row.get("control_fault"):
+    if row.get("control_fault") or row.get("control_status") == "control_bindings_incomplete":
         return "check_charger"
-    if policy.get("mean_eur_kwh") is None or policy.get("current_eur_kwh") is None or row.get("charger_connected") is None:
+    if (policy.get("current_eur_kwh") is None or row.get("charger_connected") is None
+            or policy.get("mean_eur_kwh") is None and not policy.get("negative_quarters")):
         return "waiting_data"
     if not row["charger_connected"]:
         return "disconnected"

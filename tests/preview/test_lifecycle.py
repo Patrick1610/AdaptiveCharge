@@ -62,7 +62,10 @@ async def test_full_setup_platforms_and_unload_are_read_only(tmp_path):
         assert e.state is ConfigEntryState.LOADED
         assert e.runtime_data.data["control_enabled"] is False
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),e.entry_id)
-        assert len(registered)==13
+        assert len(registered)==15
+        for key in ("price_strategy", "automatic_price"):
+            item = next(i for i in registered if i.translation_key == key)
+            assert hass.states.get(item.entity_id).state == "unavailable"
         resume = next(item for item in registered if item.translation_key == "resume_price")
         assert resume.domain == "button" and resume.config_subentry_id is None
         assert hass.states.get(resume.entity_id).state == "unavailable"
@@ -225,7 +228,7 @@ async def test_real_config_and_vehicle_subentry_flows(tmp_path):
         assert len(configured.subentries)==1
         assert configured.state is ConfigEntryState.LOADED
         registered=entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id)
-        assert len(registered)==13 and sum(e.config_subentry_id is not None for e in registered)==8
+        assert len(registered)==15 and sum(e.config_subentry_id is not None for e in registered)==8
         subentry_id=next(iter(configured.subentries))
         own=next(e.entity_id for e in registered if e.domain=="sensor")
         rejected=await hass.config_entries.subentries.async_init((configured.entry_id,"vehicle"),context={"source":"user"},data={**vehicle,"soc_entity":own})
@@ -253,7 +256,7 @@ async def test_real_config_and_vehicle_subentry_flows(tmp_path):
         hass.config_entries.async_remove_subentry(configured,subentry_id)
         await hass.async_block_till_done()
         assert configured.state is ConfigEntryState.LOADED and not configured.subentries
-        assert len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id))==5
+        assert len(entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass),configured.entry_id))==7
     finally:
         await hass.async_block_till_done()
         for configured in hass.config_entries.async_entries(DOMAIN):
@@ -390,5 +393,37 @@ async def test_charger_identity_survives_entity_rename_and_rejects_feedback(tmp_
         with pytest.raises(ValueError,match="cannot be input"):
             validate_source_bindings(hass,[{"meter_entity":own.entity_id}])
         validate_source_bindings(hass,[{"meter_entity":renamed.entity_id}])
+    finally:
+        await hass.async_stop()
+
+
+@pytest.mark.asyncio
+async def test_price_entities_are_shared_live_and_persist_without_reloading(tmp_path):
+    hass = await make_hass(tmp_path)
+    e = entry()
+    object.__setattr__(e, "data", MappingProxyType({**e.data, "rolling_price_hours": 168}))
+    try:
+        await hass.config_entries.async_add(e)
+        await hass.async_block_till_done()
+        c = e.runtime_data
+        items = entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), e.entry_id)
+        shared = {i.translation_key: i.entity_id for i in items if i.config_subentry_id is None}
+        strategy, enabled = shared["price_strategy"], shared["automatic_price"]
+        assert hass.states.get(strategy).state == "balanced"
+        assert list(hass.states.get(strategy).attributes["options"]) == ["conservative", "balanced", "active"]
+        assert hass.states.get(enabled).state == "on"
+        await hass.services.async_call("select", "select_option", {"entity_id": strategy, "option": "active"}, blocking=True)
+        await hass.services.async_call("switch", "turn_off", {"entity_id": enabled}, blocking=True)
+        assert e.runtime_data is c and not c.control.enabled
+        assert hass.states.get(strategy).state == "active"
+        assert hass.states.get(enabled).state == "off"
+        assert hass.states.get(shared["price_plan"]).state == "disabled"
+        assert await hass.config_entries.async_reload(e.entry_id)
+        await hass.async_block_till_done()
+        assert e.runtime_data is not c and not e.runtime_data.control.enabled
+        assert hass.states.get(strategy).state == "active"
+        assert hass.states.get(enabled).state == "off"
+        await hass.services.async_call("switch", "turn_on", {"entity_id": enabled}, blocking=True)
+        assert hass.states.get(shared["price_plan"]).state == "master_off"
     finally:
         await hass.async_stop()

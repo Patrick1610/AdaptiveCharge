@@ -399,7 +399,10 @@ class ChargerControl:
         """Resolve configured actuators only, including HA area/device targets."""
         if not entity_id:
             return False
-        values = lambda key: [service_data[key]] if isinstance(service_data.get(key), str) else service_data.get(key, [])
+        def values(key: str) -> list[str]:
+            value = service_data.get(key)
+            return [value] if isinstance(value, str) else value or []
+
         if entity_id in values("entity_id") or "all" in values("entity_id"):
             return True
         registry = self.hass.data.get(er.DATA_REGISTRY)
@@ -1557,7 +1560,8 @@ class ChargerControl:
         if not self.idle_blocked or self._price_pause_origin is None:
             return "price_resume_no_user_pause"
         if (self._closed or self.fault or self._external_mode or self.foreign_reason()
-                or not self._price_control_ready() or not self.coordinator._rolling_price_hours()
+                or not self._price_control_ready() or not self.coordinator.rolling_price_hours()
+                or not self.coordinator.price_enabled
                 or self._events or not self._physical_attachment()[0]):
             return "price_resume_unavailable"
         power = physical_power(self.hass, self.config, dt_util.utcnow().timestamp())
@@ -1648,11 +1652,13 @@ class ChargerControl:
         # Both Manual and Start can energise the outlet. Commit their slot in
         # the same durable snapshot as the intent, before sending either.
         reservation = None
+        reserved_policy = None
         if phase in ("manual", "charging"):
             policy = self.coordinator.rolling_policy(now)
             if not policy.get("eligible"):
                 self.price_charge = previous
                 raise DispatchRefused("price_charge_window_closed")
+            reserved_policy = policy
             reservation = self.coordinator.reserve_price_quarter(policy)
         await self.coordinator._save(immediate=True)
         try:
@@ -1674,6 +1680,13 @@ class ChargerControl:
                     raise DispatchRefused("price_charge_evse_still_charging")
             if phase in ("setting_amps", "manual", "charging"):
                 policy = self.coordinator.rolling_policy(check_at)
+                if reserved_policy is not None and (
+                    policy.get("publication_end") != reserved_policy["publication_end"]
+                    or policy.get("current_eur_kwh") is None
+                    or (policy["current_eur_kwh"] < 0) != (reserved_policy["current_eur_kwh"] < 0)
+                    or abs(policy["current_eur_kwh"] - reserved_policy["current_eur_kwh"]) > 1e-9
+                ):
+                    raise DispatchRefused("price_charge_window_closed")
                 target = self._price_amps_target(policy.get("requested_amps", 0), source, charge["original_amps"])
                 if (attachment != charge["attachment"] or not self._price_charge_allowed(target is not None)
                         or target != charge["amps"] or check_at // PRICE_QUARTER_SECONDS != now // PRICE_QUARTER_SECONDS):

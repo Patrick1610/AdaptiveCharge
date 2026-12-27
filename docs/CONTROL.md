@@ -247,25 +247,50 @@ zodra het hele prijsvenster bekend is. De bron moet kwartierprijzen
 publiceren. Een bestaande laadpaal neemt de instelling over zodra je de
 prijsconfiguratie opslaat.
 
-Vanaf 5.4 sorteert de prijsregeling alle gepubliceerde volledige kwartieren
-vanaf het lopende kwartier op all-in inkoopprijs. Bij gelijke prijs komt het
-vroegste eerst. De selectie mag over middernacht lopen en gaten bevatten.
-Het huidige gemiddelde wordt gebruikt voor de hele vooruitblik. Bij nieuwe
-prijzen en bij het verstrijken van een kwartier kan het advies veranderen.
+Op het laadpaalapparaat bedien je **Automatisch goedkoop laden** en
+**Laadstrategie**. Bij 0 uur blijven beide bedieningen onbeschikbaar. Nieuwe
+installaties beginnen met Gebalanceerd. Bij een upgrade van 5.4 blijven de
+aantallen van Terughoudend gelden totdat je een andere strategie kiest.
 
-| Selectie | Vereiste korting op het gemiddelde | Voorbeeld bij 40 ct/kWh |
-| --- | --- | --- |
-| Maximaal 4 | Elk gekozen kwartier meer dan 10% | Onder 36 ct |
-| 8 | Ook het achtste meer dan 30% | Onder 28 ct |
-| 16 | Ook het zestiende meer dan 50% | Onder 20 ct |
+De regeling sorteert alle bekende volledige kwartieren vanaf het huidige op
+all-in inkoopprijs. Bij gelijke prijs komt het vroegste eerst. De selectie mag
+over middernacht lopen en gaten bevatten. De hele vooruitblik gebruikt één
+actueel gemiddelde. Tariefwijzigingen en een nieuw kwartier kunnen het advies
+veranderen.
 
-De grenzen zijn strikt en trekken de korting af van het gemiddelde op basis
-van de absolute waarde. Ook bij negatieve prijzen geldt het maximum van 16.
-De laadpaal telt elk automatisch vrijgegeven kwartier één keer mee tot het
-einde van de bij vrijgave gepubliceerde reeks. Bij herberekening gaan deze
-verstreken plaatsen van elk maximum af. Dit blijft bewaard bij opnieuw
-aansluiten, herstart en een nieuwe publicatie. Een gedeeltelijk benut kwartier
-telt volledig mee. Alleen kijken naar de planning verbruikt geen plaatsen.
+| Strategie | Vanaf 10% korting | Vanaf 30% | Vanaf 50% |
+| --- | ---: | ---: | ---: |
+| Terughoudend | 4 | 8 | 16 |
+| Gebalanceerd | 8 | 12 | 16 |
+| Actief | 12 | 20 | 32 |
+
+Alleen de hoogste haalbare kolom geldt. Bij 40 ct/kWh gemiddeld zijn de
+grenzen inclusief 36, 28 en 20 ct/kWh. Trek eerder gebruikte kwartieren van
+elke kolom af. Bij Gebalanceerd met vier verbruikte plaatsen moeten er dus
+nog twaalf kwartieren van maximaal 20 ct zijn voor de hoogste kolom. Anders
+probeert de regeling acht kwartieren van maximaal 28 ct. Alleen de laagste
+kolom mag deels gevuld worden. Bij een gemiddelde van nul of lager vervallen
+de gewone kortingen.
+
+Een volledig kwartier met een **negatieve all-in inkoopprijs** wordt altijd
+apart geselecteerd, ook bij ontbrekende historie of een opgebruikt budget.
+De automatische regeling negeert waarden van −1 €/kWh of lager als
+onbetrouwbare bronwaarden, zoals de foutcode −999. Een tarief moet in de
+actuele reeks staan en het hele kwartier afdekken.
+Geldige negatieve kwartieren verbruiken geen plaatsen en verhogen de gewone staffel niet.
+Een prijs van exact nul valt onder de gewone regels. Zonder actuele prijs
+start de regeling niet. Hoofdschakelaar, Stop en de autolimiet blijven gelden.
+
+De teller begint opnieuw zodra de bron een nieuwere volledige lokale tariefdag
+voor vandaag of morgen publiceert (92, 96 of 100 kwartieren). Een correctie,
+tijdelijk wegvallen van de bron, middernacht, wisselen van strategie, opnieuw
+aansluiten en een herstart geven geen extra budget. Dit geldt per laadpaal,
+ook na een autowissel. Een automatisch vrijgegeven kwartier telt volledig
+mee, ook bij gedeeltelijk laden. Het lopende kwartier wordt pas in het volgende
+kwartier afgetrokken. Alleen het prijsadvies bekijken verbruikt niets.
+Gebruik een bron die hele lokale dagen publiceert. De sensor toont het einde
+van de laatst getelde tariefdag in `publication_end`. Bij uitgeput budget
+zonder opvolgende volledige dag meldt hij na die tijd `awaiting_new_publication`.
 
 **Automatische laadplanning** toont de status en de chronologische lijst
 `quarters` met tijdstempels in seconden, prijs en rang. De kaart toont lokale
