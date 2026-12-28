@@ -1429,3 +1429,126 @@ async def test_invalid_or_expired_negative_feed_cannot_start(tmp_path, price, of
         assert not ranked([-999] * 96)["requested_amps"]
     finally:
         await close(hass, c)
+
+
+def smart_readback(hass, effective: str | None) -> None:
+    """Simulate an Enphase cloud update without a Home Assistant service call."""
+    hass.states.async_set("select.ev_mode", "Smart", {"options": ["Smart", "Manual"]})
+    hass.states.async_set("sensor.ev_feedback", "SMART_CHARGING", {
+        "requested_mode": None, "preferred_mode": "SMART_CHARGING", "effective_mode": effective,
+    })
+    hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("effective", ["MANUAL_CHARGING", None])
+async def test_smart_preference_keeps_price_stop_until_effective_takeover(tmp_path, effective):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        smart_readback(hass, effective)
+        result = await tick(c, 3)
+        assert result["physical"]["positive"] and result["control_status"] == "price_charging"
+        assert not c.control.idle_blocked
+        assert calls == [("mode", "Manual"), ("capped_start", 16)]
+
+        prices(hass, .40)
+        result = await tick(c, 5)
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off")]
+        assert not result["physical"]["positive"]
+        assert c.control.price_charge["phase"] == "parked"
+        assert not c.control.idle_blocked
+
+        prices(hass, .15)
+        await tick(c, 4)
+        assert calls[-2:] == [("mode", "Manual"), ("capped_start", 16)]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_effective_smart_takeover_releases_price_control_without_a_stop(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        smart_readback(hass, "SMART_CHARGING")
+        await tick(c, 2)
+        prices(hass, .40)
+        await tick(c, 3)
+        assert c.control.price_charge is None and c.control.idle_blocked
+        assert c.control.price_charge_audit == "price_charge_external_mode_confirmed"
+        assert calls == [("mode", "Manual"), ("capped_start", 16)]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_smart_preference_during_stop_survives_reload_without_duplicate_start(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        stored = c._store_data()
+        await c.async_shutdown()
+        smart_readback(hass, "MANUAL_CHARGING")
+        c = PreviewCoordinator(hass, c.entry)
+        c.store.async_load = AsyncMock(return_value=stored)
+        c.store.async_save = AsyncMock()
+        c.store.async_delay_save = Mock()
+        c.async_request_refresh = AsyncMock()
+        await c.async_initialize()
+        assert c.control.price_charge["phase"] == "charging"
+        prices(hass, .40)
+        await tick(c)
+        assert c.control.price_charge["phase"] == "stopping"
+        await tick(c, 3)
+        assert c.control.price_charge["phase"] == "parked"
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("switch", "off")]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_stale_smart_snapshot_cannot_revoke_a_newer_manual_selection(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        charge = c.control.price_charge
+        charge["started"] = charge["manual_sent"] - 30
+        smart_readback(hass, "SMART_CHARGING")
+        hass.states.async_set("sensor.ev_report", charge["manual_sent"] - 10)
+        await tick(c, 3)
+        assert c.control.price_charge is charge and not c.control.idle_blocked
+        smart_readback(hass, "SMART_CHARGING")
+        await tick(c, 2)
+        assert c.control.price_charge is None and c.control.idle_blocked
+        assert calls == [("mode", "Manual"), ("capped_start", 16)]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_user_smart_command_takes_precedence_even_while_effective_mode_lags(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+
+        async def change_preference(call):
+            calls.append(("mode", call.data["option"]))
+            smart_readback(hass, "MANUAL_CHARGING")
+
+        hass.services.async_register("select", "select_option", change_preference)
+        await hass.services.async_call("select", "select_option", {"entity_id": "select.ev_mode", "option": "Smart"},
+                                       blocking=True, context=Context(user_id="operator"))
+        await hass.async_block_till_done()
+        await tick(c, 3)
+        prices(hass, .40)
+        await tick(c, 3)
+        assert calls == [("mode", "Manual"), ("capped_start", 16), ("mode", "Smart")]
+        assert c.control.idle_blocked and c.control.price_charge is None
+    finally:
+        await close(hass, c)

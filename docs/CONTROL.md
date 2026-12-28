@@ -325,6 +325,18 @@ oorspronkelijke stroomsterkte op dezelfde paal bevestigd is. Een nieuwe
 overname of beveiliging trekt deze mogelijkheid in. Tijdens een gewone
 prijspauze wordt de vorige modus pas hersteld zodra de kabel los is.
 Een latere handmatige laadstart neemt de bediening weer over.
+
+Bij automatisch laden kan Enphase **Slim** als voorkeur tonen terwijl de paal
+nog **Handmatig** uitvoert. AdaptiveCharge bewaart dan de geplande stop.
+Een overname door Slim op basis van de terugmelding vereist ook een actuele,
+effectieve Slim-modus. Kies je zelf Slim via Home Assistant tijdens automatisch
+laden, dan krijgt die bediening direct voorrang. Een voorkeur uit de Enphase-app
+is pas als overname herkenbaar zodra Slim ook daadwerkelijk actief wordt.
+Tot die tijd kan het volgende goedkope kwartier weer Handmatig starten.
+
+Een al vrijgegeven laadsessie wordt na een herstart niet alsnog overgenomen.
+De getoonde kwartieren blijven dan een prijsadvies.
+
 Als de kabelstatus uitvalt, stopt AdaptiveCharge zijn eigen lading via de vastgelegde
 laadpaal en wacht met het herstellen van de modus op de kabelstatus.
 De bestaande maximale duur voor Handmatig geldt ook bij automatisch bijladen.

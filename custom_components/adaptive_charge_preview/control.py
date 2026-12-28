@@ -24,7 +24,7 @@ from homeassistant.util import dt as dt_util
 from .const import PRICE_QUARTER_SECONDS, MAX_COHERENCE_SPREAD, SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
 from .core.models import demand, finite, timestamp
 from .core.planner import deadline_fallback
-from .const import AI_OPTIMISATION, DOMAIN, MAX_CHARGER_POWER_KW, MAX_CLOCK_SKEW, SELF_CONSUMPTION
+from .const import AI_OPTIMISATION, DOMAIN, MAX_CHARGER_POWER_KW, MAX_CLOCK_SKEW, MAX_EVSE_AGE, SELF_CONSUMPTION
 from .sources import charger_settings, connection_identity, meter_kwh, physical_power, price_feed_live, state, uses_plug_identity, vehicle_snapshot
 
 if TYPE_CHECKING:
@@ -445,8 +445,12 @@ class ChargerControl:
                 action == ("switch", "toggle") and switch and switch.state == "on"
             )
             explicit_stop = bool(stopping and event.context.user_id)
+            # A deliberate operator command is stronger evidence than passive cloud feedback.
+            user_smart = (mode_target and action == ("select", "select_option")
+                          and service_data.get("option") == "Smart" and not self._price_stop_requested)
             takeover = bool(event.context.user_id and not (stopping or amps_target) and self.price_charge
-                            and (self.price_charge["phase"] == "parked" or self.price_charge.get("keep_stopped")))
+                            and (self.price_charge["phase"] == "parked" or self.price_charge.get("keep_stopped")
+                                 or self.price_charge["phase"] == "charging" and user_smart))
             self.interrupt_idle_start(stop=explicit_stop)
             self._events.append({"kind": "price_override", "stop": explicit_stop, "takeover": takeover,
                                  "amps_override": bool(amps_target)})
@@ -1860,6 +1864,24 @@ class ChargerControl:
                     and power["independent"] and self._price_charger_stopped(power)
                     and power["received_at"] >= charge["sent"])
 
+    def _price_takeover_confirmed(self, charge: dict[str, Any], now: float) -> bool:
+        """A Smart preference alone cannot release an owned Manual price stop."""
+        cfg = self.config
+        report = state(self.hass, cfg.get("control_report_entity"))
+        reported_at = timestamp(report.state) if report else None
+        if reported_at is None or reported_at < charge["started"]:
+            return False
+        if self._mode_confirmed("Green"):
+            return True
+        # Cached Smart can be a valid baseline for our own handoff. It is
+        # insufficient evidence of an unsolicited change after a Manual write.
+        if (reported_at < charge.get("manual_sent", charge["started"])
+                or not -MAX_CLOCK_SKEW <= now - reported_at <= MAX_EVSE_AGE):
+            return False
+        feedback = state(self.hass, cfg.get("control_feedback_entity"))
+        return bool(feedback and feedback.attributes.get("effective_mode") == "SMART_CHARGING"
+                    and self._mode_confirmed("Smart"))
+
     async def _price_charge_step(self, result: dict[str, Any], now: float, *, releasing: bool = False) -> bool:
         """Run cable-only automatic charging under separate ownership from vehicle requests."""
         charge, cfg = self.price_charge, self.config
@@ -1956,11 +1978,8 @@ class ChargerControl:
         elapsed = now - charge["sent"]
         hold = (self.enabled and not releasing and not result.get("active_vehicle")
                 and policy.get("enabled") and not charge.get("yield_amps_override"))
-        report = state(self.hass, cfg.get("control_report_entity"))
-        reported_at = timestamp(report.state) if report else None
-        if (phase in ("charging", "stopping", "parked") and not charge.get("keep_stopped") and not self._price_stop_requested
-                and reported_at is not None and reported_at >= charge["started"]
-                and (self._mode_confirmed("Smart") or self._mode_confirmed("Green"))):
+        if (phase in ("charging", "stopping", "parked") and not charge.get("keep_stopped")
+                and not self._price_stop_requested and self._price_takeover_confirmed(charge, now)):
             self.block_idle_for_connection()
             await self._retire_price_charge("price_charge_external_mode_confirmed")
             return False
