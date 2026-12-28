@@ -21,7 +21,7 @@ from homeassistant.helpers.event import async_track_point_in_utc_time, async_tra
 from homeassistant.helpers import entity_registry as er, device_registry as dr, area_registry as ar
 from homeassistant.util import dt as dt_util
 
-from .const import PRICE_QUARTER_SECONDS, MAX_COHERENCE_SPREAD, SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
+from .const import MAX_ROLLING_CHARGE_AMPS, PRICE_QUARTER_SECONDS, MAX_COHERENCE_SPREAD, SURGE_START_SECONDS, SURGE_PERSISTENCE_SECONDS, SURGE_COOLDOWN_SECONDS
 from .core.models import demand, finite, timestamp
 from .core.planner import deadline_fallback
 from .const import AI_OPTIMISATION, DOMAIN, MAX_CHARGER_POWER_KW, MAX_CLOCK_SKEW, MAX_EVSE_AGE, SELF_CONSUMPTION
@@ -43,6 +43,8 @@ VEHICLE_BINDING_KEYS = ("kind", "cable_entity", "vehicle_charge_switch_entity", 
 PRICE_CHARGE_BINDING_KEYS = (*BINDING_KEYS, "charger_connectivity_entity", "enphase_profile")
 TRANSIENT_INTERLOCKS = {"waiting_legacy_request_state", "waiting_legacy_controller_state", "control_bindings_incomplete", "waiting_actuator_source"}
 OWNERSHIP_LOST = {"external_mode_command_requires_new_start", "foreign_controller_requires_new_start"}
+UNSOLICITED_RESTART = "price_charge_restarted_after_confirmed_stop"
+RELEASED_RESTART = "price_charge_external_session_released"
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -85,6 +87,7 @@ class ChargerControl:
         self.green_hold: dict[str, Any] | None = None
         self.idle_blocked = False
         self._price_pause_origin: str | None = None
+        self._restart_observed_at = 0.0
         self._charger_outage = False
         self.pause_audit: dict[str,Any] | None = None
         self._green_interrupt = False
@@ -279,13 +282,29 @@ class ChargerControl:
             self.block_idle_for_connection()
 
         self._price_pause_origin = self._restored_pause_origin(data)
+        if self._price_pause_origin == "restart":
+            # A reload cannot attest to the last power sample before shutdown.
+            self._restart_observed_at = dt_util.utcnow().timestamp()
 
     def _restored_pause_origin(self, data: dict[str, Any]) -> str | None:
         """Recover a pause reason, never permission to start without a button press."""
+        # Consume this b2-only marker even when it is rejected. No b3 writer
+        # produces it. It can go once upgrades from b2 are no longer supported.
+        legacy_release = self.price_charge_audit == "price_charge_mode_cleanup_relinquished"
+        if legacy_release:
+            self.price_charge_audit = "price_charge_unplug_cleanup_relinquished"
         if not self.idle_blocked or data.get("price_charge") is not None and not self.price_charge:
             return None
         if "price_pause_origin" in data:
             origin = data["price_pause_origin"]
+            # b2 discarded the pause reason when Smart returned after an
+            # unsolicited restart. Migrate once, never auto-start on restore.
+            if (legacy_release and origin is None and data.get("green_interrupt") is True
+                    and self.price_charge is None and self._legacy_release_after_vehicle()):
+                self.price_charge_audit = RELEASED_RESTART
+                return "restart"
+            if origin == "restart" and self.price_charge_audit in (UNSOLICITED_RESTART, RELEASED_RESTART):
+                return origin
             return origin if origin in ("user", "legacy_handoff") else None
         # b2 recorded explicit Stop even before the first selected quarter.
         if data.get("price_user_stop") is True:
@@ -303,6 +322,18 @@ class ChargerControl:
             # A late readback must still be verified when the button is pressed.
             return "legacy_handoff"
         return None
+
+    def _legacy_release_after_vehicle(self) -> bool:
+        """A b2 audit can outlive a new vehicle Start and a cable safety pause."""
+        now = dt_util.utcnow().timestamp()
+        latest = max(self.coordinator._price_grants, default=0)
+        if not now - 86400 <= latest <= now or self.fault != "external_mode_command_requires_new_start":
+            return False
+        if self.grant and not self.owns(self.grant["vehicle_id"], terminal=True):
+            return False
+        return all(s.terminal and s.started_at < latest and s.reason not in (
+            "vehicle_disconnected", "vehicle_departed", "conflicting_stored_requests"
+        ) for s in self.coordinator.sessions.values())
 
     def as_dict(self) -> dict[str, Any]:
         """Return the persisted authority and bounded asynchronous operation."""
@@ -354,6 +385,7 @@ class ChargerControl:
                 # The shared cable still has to report a physical unplug before
                 # idle automation can acquire a different attachment.
                 self.block_idle_for_connection()
+                self.price_charge_audit = "price_charge_attachment_protection"
             # The cable stop ended authority. Never carry a pending Smart or
             # Manual transition onto a later vehicle, even after a reload.
             if self.grant["manual_since"] is not None:
@@ -1290,7 +1322,7 @@ class ChargerControl:
                 "external_mode_command_requires_new_start": "De laadmodus is door een andere bediening gewijzigd. De opdracht blijft bewaard; een nieuwe eigen Start is nodig voor overname.",
                 "unplug_smart_waiting_readback": "De laadpaal meldde loskoppelen. AdaptiveCharge wacht nog op bruikbare terugmelding om van Handmatig naar Slim te gaan. Controleer de laadpaal en de vermogenssensor.",
                 "price_charge_amps_exceeded": "Het gemeten vermogen overschreed de ingestelde laadstroom. De paal kreeg direct een stopopdracht. Alleen bij een korte startpiek is één nieuwe poging in een later voordelig kwartier mogelijk.",
-                "price_charge_restarted_after_confirmed_stop": "De paal is na een bevestigde stop opnieuw gaan laden buiten AdaptiveCharge. Controleer het laadpunt.",
+                UNSOLICITED_RESTART: "De paal laadt opnieuw na een bevestigde stop. AdaptiveCharge gaf geen nieuwe start. Controleer de laadsessie. Na bevestigde stilstand kun je de prijsregeling hervatten als de knop beschikbaar is.",
                 "unplug_smart_unconfirmed": "Na loskoppelen kon AdaptiveCharge Slim niet bevestigen. Controleer de laadmodus vóór je opnieuw aansluit.",
             }.get(reason, "Geen automatische nieuwe laadstart. Controleer de besturingsstatus en het fysieke laadvermogen; een aangevraagde stop kan nog onbevestigd zijn.")
             if reason in {"actuator_feedback_timeout", "owned_stop_unconfirmed"} and self.pending and self.pending["kind"] == "stop":
@@ -1559,28 +1591,76 @@ class ChargerControl:
                     and type(previous) is int and finite(source.state) == previous
                     and self._price_amps_target(previous, source) == previous)
 
+    def _parked_resume_ready(self) -> bool:
+        """A parked price session may still owe a protected cleanup."""
+        charge = self.price_charge
+        return bool(charge and charge["phase"] == "parked" and not charge.get("yield_amps_override")
+                    and not any(k in charge for k in ("restore_amps", "retry_after", "surge_at", "cleanup_since"))
+                    and charge["binding"] == self._price_charge_binding(self.config)
+                    and self._mode_confirmed("Manual"))
+
+    def _restart_handoff_confirmed(self, charging: State, power: dict[str, Any]) -> bool:
+        """Require post-stop evidence before an operator can rearm price selection."""
+        report = state(self.hass, self.config.get("control_report_entity"))
+        reported = timestamp(report.state) if report else None
+        feedback = state(self.hass, self.config.get("control_feedback_entity"))
+        source = self._price_amps_source()
+        switch = state(self.hass, self.config.get("charger_switch_entity"))
+        if not feedback or not switch or not source or reported is None:
+            return False
+        stopped_at = max(charging.last_changed.timestamp(), switch.last_changed.timestamp(), self._restart_observed_at)
+        if (min(reported, power["received_at"]) < stopped_at - 2
+                or self._price_amps_target(MAX_ROLLING_CHARGE_AMPS, source) is None
+                or not -MAX_CLOCK_SKEW <= dt_util.utcnow().timestamp() - reported <= MAX_EVSE_AGE):
+            return False
+        audit = self.price_amps_audit or {}
+        if audit.get("reason") == "price_charge_amps_restore_timeout" and (
+            source.entity_id != audit.get("entity_id") or finite(source.state) != audit.get("previous_amps")
+        ):
+            return False
+        effective = feedback.attributes.get("effective_mode")
+        charge = self.price_charge
+        if charge:
+            return bool(self.price_charge_audit == UNSOLICITED_RESTART and self._parked_resume_ready()
+                        and charge.get("return_only")
+                        and charge["baseline"] == "Smart" and charge.get("manual_sent")
+                        and charge.get("amps_entity") == source.entity_id
+                        and charge.get("original_amps") == finite(source.state)
+                        and effective == "MANUAL_CHARGING")
+        return (self.price_charge_audit == RELEASED_RESTART and self._mode_confirmed("Smart")
+                and effective in ("GREEN_CHARGING", "SMART_CHARGING"))
+
+    @property
+    def price_control_fault(self) -> str | None:
+        """Keep vehicle diagnostics without attributing a retired grant to idle pricing."""
+        if (self.fault == "external_mode_command_requires_new_start" and not self._external_mode
+                and not (self.grant and (self.grant.get("ai_stop_latched") or self.grant.get("unplug_restore")))
+                and self._price_control_ready() and not self.foreign_reason()):
+            return None
+        return self.fault
+
     def price_resume_blocker(self) -> str | None:
         """Use the same live checks for the price sensor, button and command."""
         if not self.idle_blocked or self._price_pause_origin is None:
             return "price_resume_no_user_pause"
-        if (self._closed or self.fault or self._external_mode or self.foreign_reason()
+        if (self._closed or self.price_control_fault or self._external_mode or self.foreign_reason()
                 or not self._price_control_ready() or not self.coordinator.rolling_price_hours()
                 or not self.coordinator.price_enabled
                 or self._events or not self._physical_attachment()[0]):
             return "price_resume_unavailable"
         power = physical_power(self.hass, self.config, dt_util.utcnow().timestamp())
         charging = self._price_charger_entity("binary_sensor", "charging")
+        if self._price_pause_origin == "restart" and power["positive"]:
+            self._restart_observed_at = max(self._restart_observed_at, power["received_at"])
         if not (power["independent"] and self._price_charger_stopped(power)
                 and charging and charging.state == "off"):
             return "price_resume_waiting_for_idle"
         if self._price_pause_origin == "legacy_handoff" and not self._legacy_handoff_confirmed():
             return "price_resume_waiting_for_handoff"
+        if self._price_pause_origin == "restart":
+            return None if self._restart_handoff_confirmed(charging, power) else "price_resume_waiting_for_handoff"
         charge = self.price_charge
-        if charge and (charge["phase"] != "parked" or not charge.get("keep_stopped")
-                       or charge.get("return_only") or charge.get("yield_amps_override")
-                       or any(key in charge for key in ("restore_amps", "retry_after", "surge_at", "cleanup_since"))
-                       or charge["binding"] != self._price_charge_binding(self.config)
-                       or not self._mode_confirmed("Manual")):
+        if charge and (not self._parked_resume_ready() or not charge.get("keep_stopped") or charge.get("return_only")):
             return "price_resume_unconfirmed_charger"
         return None
 
@@ -1591,18 +1671,25 @@ class ChargerControl:
         charge = self.price_charge
         previous = deepcopy(charge)
         previous_origin = self._price_pause_origin
+        previous_audit = self.price_charge_audit
+        previous_stop = self._price_stop_requested
         if charge:
             attachment, _ = self._physical_attachment()
             # A restart can change last_changed. Only this explicit operator
             # action authorises the currently plugged-in, independently idle outlet.
             charge.update(attachment=attachment, keep_stopped=False)
+            charge.pop("return_only", None)
+        if previous_origin == "restart":
+            self.price_charge_audit = "price_charge_external_session_acknowledged"
         self._clear_idle_pause()
         self._price_stop_requested = False
         try:
             await self.coordinator._save(immediate=True)
         except (Exception, asyncio.CancelledError):
             self.price_charge = previous
-            self.idle_blocked = self._green_interrupt = self._price_stop_requested = True
+            self.price_charge_audit = previous_audit
+            self.idle_blocked = self._green_interrupt = True
+            self._price_stop_requested = previous_stop
             self._price_pause_origin = previous_origin
             raise
 
@@ -1947,9 +2034,11 @@ class ChargerControl:
             await self._retire_price_charge("price_charge_cleanup_binding_changed", notify=True)
             return False
         if charge.get("return_only") and charge["phase"] == "parked":
+            self.status = UNSOLICITED_RESTART
             if (result.get("active_vehicle") or releasing or self._mode_confirmed("Smart")
                     or self._mode_confirmed("Green") or attachment and attachment != charge["attachment"]):
-                await self._retire_price_charge("price_charge_mode_cleanup_relinquished")
+                await self._retire_price_charge(RELEASED_RESTART if self._price_pause_origin == "restart"
+                                                else "price_charge_unplug_cleanup_relinquished")
                 return False
             if self._price_return_safe(charge, unplugged, power):
                 try:
@@ -2039,13 +2128,26 @@ class ChargerControl:
                     else:
                         await self._finish_price_stop(charge, attachment, unplugged, now, hold=hold)
                 elif power["positive"]:
+                    ordinary_pause = (not self.idle_blocked and not self._green_interrupt
+                                      and not charge.get("keep_stopped") and attachment == charge["attachment"]
+                                      and not self._price_stop_requested and not self._events)
                     self.block_idle_for_connection()
-                    reason = "price_charge_restarted_after_confirmed_stop"
+                    reason = UNSOLICITED_RESTART
+                    feedback = state(self.hass, cfg.get("control_feedback_entity"))
+                    _LOGGER.warning("Power resumed %.0fs after stop command (%.2f kW, price controller parked, "
+                                    "ordinary pause=%s, preferred=%s, effective=%s, independent=%s)",
+                                    now - charge["sent"], power["kw"], ordinary_pause,
+                                    feedback and feedback.attributes.get("preferred_mode"),
+                                    feedback and feedback.attributes.get("effective_mode"), power["independent"])
                     if (charge["baseline"] == "Smart" and charge.get("manual_sent")
                             and self._mode_confirmed("Manual") and not charge.get("yield_amps_override")):
+                        if ordinary_pause and power["independent"] and self._parked_resume_ready():
+                            self._price_pause_origin = "restart"
+                            self._restart_observed_at = power["received_at"]
                         # Keep only the obligation to restore Smart on physical
                         # unplug. Do not stop or adopt the uncommanded session.
                         charge["return_only"] = True
+                        self.status = reason
                         self.price_charge_audit = reason
                         await self.coordinator._save(immediate=True)
                         await self._notify_fault(reason)

@@ -40,7 +40,7 @@ class PreviewSensor(PreviewEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         if self.vehicle_id:
             return self.row
-        return {key: self.row.get(key) for key in ("control_enabled", "read_only", "control_status", "control_fault", "control_pending", "active_vehicle", "physical", "meter_kwh", "native_token", "limit_audit", "economic_policy", "economic_pause", "economic_pause_audit", "idle_green_blocked", "command_generation", "integration_version", "unmetered_exposure_upper_kwh", "owned_manual", "limit_cleanup_pending", "enphase_profile", "observed_enphase_profile", "ai_stop_latched", "rolling_price_policy", "rolling_price_charge_phase", "rolling_price_charge_audit", "rolling_price_amps_audit")}
+        return {key: self.row.get(key) for key in ("control_enabled", "read_only", "control_status", "control_fault", "price_control_fault", "control_pending", "active_vehicle", "physical", "meter_kwh", "native_token", "limit_audit", "economic_policy", "economic_pause", "economic_pause_audit", "idle_green_blocked", "command_generation", "integration_version", "unmetered_exposure_upper_kwh", "owned_manual", "limit_cleanup_pending", "enphase_profile", "observed_enphase_profile", "ai_stop_latched", "rolling_price_policy", "rolling_price_charge_phase", "rolling_price_charge_audit", "rolling_price_amps_audit")}
 
 
 PRICE_STATES = ("disabled", "request", "stopped", "master_off", "waiting_data",
@@ -58,7 +58,8 @@ def price_plan_state(row: dict[str, Any]) -> str:
         return "master_off"
     if row.get("idle_green_blocked") or row.get("ai_stop_latched"):
         return "stopped"
-    if row.get("control_fault") or row.get("control_status") == "control_bindings_incomplete":
+    if (row.get("price_control_fault", row.get("control_fault"))
+            or row.get("control_status") == "control_bindings_incomplete"):
         return "check_charger"
     if (policy.get("current_eur_kwh") is None or row.get("charger_connected") is None
             or policy.get("mean_eur_kwh") is None and not policy.get("negative_quarters")):

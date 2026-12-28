@@ -1552,3 +1552,253 @@ async def test_user_smart_command_takes_precedence_even_while_effective_mode_lag
         assert c.control.idle_blocked and c.control.price_charge is None
     finally:
         await close(hass, c)
+
+
+def released_price_stop(c):
+    """Previous release yielded after an unrequested start, then saw Smart again."""
+    q = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+    c._price_grants.setdefault(q - 900, q + 86400)
+    stored = c.control.as_dict()
+    stored.update(idle_blocked=True, green_interrupt=True, price_pause_origin=None,
+                  price_charge=None, price_charge_audit="price_charge_mode_cleanup_relinquished",
+                  fault="external_mode_command_requires_new_start")
+    return stored
+
+
+@pytest.mark.asyncio
+async def test_resume_released_price_stop_after_update_and_only_run_selected_quarters(tmp_path):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        # A retired vehicle request is distinct from the charger price budget.
+        await c.async_preview_action("start", vehicle, {"target_range_km": 225, "departure": "now"})
+        c.sessions[vehicle].stop("physical_charger_unplug_edge")
+        c.sessions[vehicle].started_at -= 7200
+        c.control.grant["ai_detached"] = True
+        c.control.restore(released_price_stop(c))
+        c.control.restore(c.control.as_dict())
+        prices(hass, .40)
+        generation, grants = c.generation, dict(c._price_grants)
+        result = await tick(c, 4)
+        assert price_plan_state(result) == "stopped" and result["price_resume_available"]
+        assert not calls
+        await ResumePriceButton(c).async_press()
+        assert price_plan_state(await tick(c, 3)) == "no_slots"
+        assert not calls and c.generation == generation and c._price_grants == grants
+        assert c.sessions[vehicle].terminal
+        for count in (1, 2):
+            prices(hass, .15)
+            assert price_plan_state(await tick(c, 5)) == "charging"
+            prices(hass, .40)
+            assert price_plan_state(await tick(c, 4)) == "no_slots"
+            assert calls.count(("capped_start", 16)) == calls.count(("switch", "off")) == count
+        assert c.sessions[vehicle].terminal and not c.control.idle_blocked
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unsafe", ["active", "unknown", "power", "foreign", "fault", "manual",
+                                    "stale", "newer_stop", "missing_amps", "changed_amps"])
+async def test_released_price_resume_never_takes_over_unsafe_charger(tmp_path, unsafe):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        c.control.restore(released_price_stop(c))
+        if unsafe == "active":
+            hass.states.async_set("binary_sensor.ev_charging", "on")
+        elif unsafe == "unknown":
+            hass.states.async_set("binary_sensor.evse_plug", "unavailable")
+        elif unsafe == "power":
+            hass.states.async_set("sensor.hw_power", 10000, {"unit_of_measurement": "W"})
+        elif unsafe == "foreign":
+            hass.states.async_set("input_boolean.legacy_master", "on")
+        elif unsafe == "fault":
+            c.control.fault = "actuator_feedback_timeout"
+        elif unsafe == "manual":
+            smart_readback(hass, "MANUAL_CHARGING")
+        elif unsafe == "stale":
+            hass.states.async_set("sensor.ev_report", "2020-01-01T00:00:00Z")
+        elif unsafe == "newer_stop":
+            c.control.block_idle_for_connection(price_stop=True)
+            c.control.restore(c.control.as_dict())
+        elif unsafe == "missing_amps":
+            hass.states.async_set(CHARGING_AMPS, "unavailable")
+        elif unsafe == "changed_amps":
+            c.control.price_amps_audit = restored_handoff(c)["price_amps_audit"]
+            hass.states.async_set(CHARGING_AMPS, 6, AMP_ATTRIBUTES)
+        prices(hass, .15)
+        assert not (await tick(c, 3))["price_resume_available"]
+        with pytest.raises(ValueError, match="price_resume_"):
+            await c.async_resume_price()
+        assert c.control.idle_blocked and not calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_unsolicited_restart_after_price_stop_waits_for_confirmed_idle_and_resume(tmp_path, handoff):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        prices(hass, .40)
+        await tick(c, 4)
+        before = list(calls)
+        assert before[-1] == ("switch", "off")
+        hass.states.async_set("sensor.hw_power", 10400, {"unit_of_measurement": "W"})
+        await tick(c, 2)
+        hass.states.async_set("switch.ev_charger", "on")
+        hass.states.async_set("binary_sensor.ev_charging", "on")
+        prices(hass, .15)
+        result = await tick(c, 3)
+        assert not result["price_resume_available"] and result["idle_green_blocked"]
+        assert result["control_status"] == "price_charge_restarted_after_confirmed_stop"
+        if handoff:
+            smart_readback(hass, "GREEN_CHARGING")
+        hass.states.async_set("switch.ev_charger", "off")
+        hass.states.async_set("sensor.hw_power", 6, {"unit_of_measurement": "W"})
+        assert not (await tick(c, 3))["price_resume_available"]
+        hass.states.async_set("binary_sensor.ev_charging", "off")
+        hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+        assert (await tick(c, 3))["price_resume_available"]
+        assert calls == before
+        await c.async_resume_price()
+        assert price_plan_state(await tick(c, 4)) == "charging"
+        assert calls.count(("capped_start", 16)) == 2
+        prices(hass, .40)
+        await tick(c, 4)
+        assert calls.count(("switch", "off")) == 2
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_resume_recovery_commit_failure_preserves_pause_and_used_quarters(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        # Two already used quarters stay spent across the full coordinator reload.
+        q = int(datetime.now(timezone.utc).timestamp() // 900) * 900
+        c._price_grants = {q - 1800: q + 86400, q - 900: q + 86400}
+        stored = c._store_data()
+        stored["control"] = released_price_stop(c)
+        stored["control"]["price_amps_audit"] = restored_handoff(c)["price_amps_audit"]
+        await c.async_shutdown()
+        c = PreviewCoordinator(hass, c.entry)
+        c.store.async_load = AsyncMock(return_value=stored)
+        c.store.async_save = AsyncMock()
+        c.store.async_delay_save = Mock()
+        c.async_request_refresh = AsyncMock()
+        await c.async_initialize()
+        data = [{"time": q + i * 900, "price": .30 if i < 0 else .28 if i == 0 else .16}
+                for i in range(-4, 14)]
+        hass.states.async_set("sensor.price", .28, {"data": data})
+        hass.states.async_set("sensor.ev_report", (datetime.now(timezone.utc)-timedelta(minutes=3)).isoformat())
+        assert (await tick(c, 2))["price_resume_blocker"] == "price_resume_waiting_for_handoff"
+        smart_readback(hass, "GREEN_CHARGING")
+        result = await tick(c, 2)
+        assert not calls and result["price_resume_available"]
+        prior = c.control.as_dict()
+        with patch.object(c.store, "async_save", side_effect=OSError("disk full")):
+            with pytest.raises(OSError):
+                await c.async_resume_price()
+        assert c.control.as_dict() == prior and not calls
+        await c.async_resume_price()
+        result = await tick(c, 3)
+        policy = result["rolling_price_policy"]
+        assert price_plan_state(result) == "scheduled" and not calls
+        assert policy["used_quarters"] == 2 and policy["tier"] == 12
+        assert len(policy["quarters"]) == 10 and policy["quarters"][0]["start"] == q + 900
+        assert c._store_data()["price_grants"] == stored["price_grants"]
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["operator_stop", "manual_override", "unplug"])
+async def test_new_operator_or_unplug_supersedes_recovery_after_unexpected_power(tmp_path, action):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        prices(hass, .40)
+        await tick(c, 4)
+        hass.states.async_set("sensor.hw_power", 10400, {"unit_of_measurement": "W"})
+        await tick(c, 2)
+        assert c.control.price_charge["return_only"]
+        hass.states.async_set("sensor.hw_power", 6, {"unit_of_measurement": "W"})
+        hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+        assert (await tick(c, 2))["price_resume_available"]
+        if action == "operator_stop":
+            hass.states.async_set("binary_sensor.ev_charging", "on")
+            await c.async_preview_action("stop", vehicle, {})
+        elif action == "manual_override":
+            await hass.services.async_call("switch", "turn_on", {"entity_id": "switch.ev_charger"},
+                                           blocking=True, context=Context(user_id="operator"))
+            await hass.async_block_till_done()
+        else:
+            hass.states.async_set("binary_sensor.evse_plug", "off")
+            hass.states.async_set("sensor.hw_power", 4, {"unit_of_measurement": "W"})
+        result = await tick(c, 4)
+        assert not result["price_resume_available"]
+        assert calls.count(("capped_start", 16)) == 1
+        if action == "operator_stop":
+            hass.states.async_set("binary_sensor.ev_charging", "off")
+            hass.states.async_set("sensor.ev_report", datetime.now(timezone.utc).isoformat())
+            assert (await tick(c, 2))["price_resume_available"]
+            prices(hass, .15)
+            assert price_plan_state(await tick(c, 2)) == "stopped"
+            await c.async_resume_price()
+            assert price_plan_state(await tick(c, 4)) == "charging"
+            return
+        if action == "unplug":
+            assert not c.control.idle_blocked
+            assert calls[-1] == ("mode", "Smart")
+        else:
+            assert c.control.idle_blocked
+            assert ("mode", "Smart") not in calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["vehicle_disconnected", "later_request", "no_price_proof"])
+async def test_sticky_b2_audit_cannot_promote_a_later_cable_block(tmp_path, reason):
+    hass, c, vehicle, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        await c.async_preview_action("start", vehicle, {"target_range_km": 225, "departure": "now"})
+        request = c.sessions[vehicle]
+        request.stop("vehicle_disconnected" if reason == "vehicle_disconnected" else "explicit_preview_stop")
+        c.control.attachment_ended(request.started_at + 1, charger_unplugged=False)
+        assert c.control.price_charge_audit == "price_charge_attachment_protection"
+        saved = released_price_stop(c)
+        if reason != "later_request":
+            request.started_at -= 7200
+        if reason == "no_price_proof":
+            c._price_grants.clear()
+        c.control.restore(saved)
+        assert c.control.price_resume_blocker() == "price_resume_no_user_pause"
+        c._price_grants[int(datetime.now(timezone.utc).timestamp())] = 1
+        c.control.restore(c.control.as_dict())
+        assert not (await tick(c, 2))["price_resume_available"]
+        assert not calls
+    finally:
+        await close(hass, c)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_mode_cannot_turn_unexpected_power_into_resumable_stop(tmp_path):
+    hass, c, _, calls = await idle_charger(tmp_path, ai=True)
+    try:
+        prices(hass, .15)
+        await tick(c, 4)
+        prices(hass, .40)
+        await tick(c, 4)
+        smart_readback(hass, "MANUAL_CHARGING")
+        hass.states.async_set("sensor.hw_power", 10400, {"unit_of_measurement": "W"})
+        await tick(c, 2)
+        smart_readback(hass, "GREEN_CHARGING")
+        hass.states.async_set("sensor.hw_power", 6, {"unit_of_measurement": "W"})
+        assert (await tick(c, 3))["price_resume_blocker"] == "price_resume_no_user_pause"
+        assert calls.count(("capped_start", 16)) == 1
+    finally:
+        await close(hass, c)

@@ -210,7 +210,6 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._price_publication = publication
         elif "price_publication" not in stored and self._price_grants:
             self._price_publication = max(self._price_grants.values())
-        self.control.restore(stored.get("control"))
         for vehicle_id, data in stored.get("sessions", {}).items():
             if vehicle_id not in self.profiles:
                 continue
@@ -226,6 +225,8 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if len(active) > 1:
             for request in active:
                 request.stop("conflicting_stored_requests")
+        # A legacy price pause needs the ordering of vehicle and price requests.
+        self.control.restore(stored.get("control"))
         source_ids = {str(v) for cfg in [dict(self.entry.data), *self.profiles.values()] for k, v in cfg.items() if k.endswith("_entity") and k != "current_limit_entity" and v}
         if source_ids:
             self._unsub = async_track_state_change_event(self.hass, source_ids, self._source_changed)
@@ -447,6 +448,7 @@ class PreviewCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                           rolling_price_amps_audit=deepcopy(self.control.price_amps_audit),
                           rolling_price_charge_phase=self.control.price_charge["phase"] if self.control.price_charge else None)
             blocker = self.control.price_resume_blocker()
+            result["price_control_fault"] = self.control.price_control_fault
             result["price_resume_available"] = blocker is None
             result["price_resume_blocker"] = blocker if self.control.idle_blocked else None
             for row in result["vehicles"].values():

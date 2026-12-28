@@ -326,6 +326,24 @@ overname of beveiliging trekt deze mogelijkheid in. Tijdens een gewone
 prijspauze wordt de vorige modus pas hersteld zodra de kabel los is.
 Een latere handmatige laadstart neemt de bediening weer over.
 
+Ziet de onafhankelijke meter tijdens een gewone prijspauze opnieuw laadvermogen,
+dan geeft AdaptiveCharge de paal vrij. De bron van die start is niet altijd
+zichtbaar. De regeling stuurt geen tweede stop en neemt een lopende sessie
+niet over. Zodra de schakelaar, de laadstatus en de onafhankelijke meter
+stilstand bevestigen en er een actueel paalrapport is, kan **Automatisch
+laden hervatten** weer beschikbaar worden. Dit geldt ook na terugkeer naar
+Slim met Green als effectieve modus. Een nieuwe bediening of beveiliging
+kan herstel verhinderen. De knop geeft alleen de bestaande prijselectie vrij.
+Een herstart alleen geeft geen toestemming om te laden.
+
+Vanaf 5.5.0b3 heet de oude diagnose `price_charge_mode_cleanup_relinquished`
+bij gewone vrijgave `price_charge_unplug_cleanup_relinquished` en na een
+herkende onverwachte laadstart `price_charge_external_session_released`.
+De oude melding wordt eenmalig beoordeeld aan de hand van de laatste
+voertuigopdracht en later gebruikte prijskwartieren. `control_fault` bewaart
+de diagnose van de voertuigopdracht. `price_control_fault` laat zien welke
+fout voor automatisch laden nog van toepassing is.
+
 Bij automatisch laden kan Enphase **Slim** als voorkeur tonen terwijl de paal
 nog **Handmatig** uitvoert. AdaptiveCharge bewaart dan de geplande stop.
 Een overname door Slim op basis van de terugmelding vereist ook een actuele,
